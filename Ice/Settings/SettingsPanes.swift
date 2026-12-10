@@ -22,10 +22,15 @@ enum SettingsPanes {
         model: SettingsModel,
         menuBar: MenuBarController,
         updater: DragonUpdater,
-        selection: SettingsSelection
+        selection: SettingsSelection,
+        onHotKeyRecordingChange: @escaping (Bool) -> Void = { _ in }
     ) -> [AnySettingsPane] {
         [
-            AnySettingsPane(GeneralPane(model: model, menuBar: menuBar)),
+            AnySettingsPane(GeneralPane(
+                model: model,
+                menuBar: menuBar,
+                onHotKeyRecordingChange: onHotKeyRecordingChange
+            )),
             AnySettingsPane(PermissionsSettingsPane(permissions: [.accessibility()])),
             AnySettingsPane(BackupSettingsPane(config: BackupConfig(
                 appName: Constants.displayName,

@@ -25,12 +25,16 @@ final class SettingsModel {
             }
             store.save(settings)
             if settings.hidden != oldValue.hidden
+                || settings.alwaysHidden != oldValue.alwaysHidden
                 || settings.pausesHidingForAppsMacOSHides != oldValue.pausesHidingForAppsMacOSHides
                 || settings.appsMacOSHides != oldValue.appsMacOSHides {
                 onHiddenChange()
             }
             if settings.showInMenuBar != oldValue.showInMenuBar {
                 onShowInMenuBarChange()
+            }
+            if settings.searchHotKey != oldValue.searchHotKey {
+                onSearchHotKeyChange()
             }
         }
     }
@@ -43,6 +47,9 @@ final class SettingsModel {
 
     /// Called when "Show in menu bar" changes, so the Ice icon follows.
     @ObservationIgnored var onShowInMenuBarChange: () -> Void = {}
+
+    /// Called when the Quick Search global shortcut changes, so the hotkey registration follows.
+    @ObservationIgnored var onSearchHotKeyChange: () -> Void = {}
 
     /// - Parameter legacyDefaults: where 2.x kept its settings, read once on a first launch.
     init(suiteName: String = SettingsModel.suiteName, legacyDefaults: UserDefaults = .standard) {
@@ -150,12 +157,29 @@ final class SettingsModel {
         macOSHidesItemIDs.contains(item.id) && !isHidden(item)
     }
 
+    func visibility(for item: MenuBarItem) -> IceSettings.ItemVisibility {
+        settings.visibility(for: item.id)
+    }
+
+    func setVisibility(_ visibility: IceSettings.ItemVisibility, for item: MenuBarItem) {
+        settings.setVisibility(visibility, for: item.id)
+    }
+
     func isHidden(_ item: MenuBarItem) -> Bool {
         settings.isHidden(item.id)
     }
 
     func setHidden(_ isHidden: Bool, for item: MenuBarItem) {
         settings.setHidden(isHidden, for: item.id)
+    }
+
+    /// All active menu bar items available to Quick Search.
+    var searchableItems: [SearchableMenuBarItem] {
+        settings.searchableItems(
+            discovered: discovered,
+            runningBundles: Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier)),
+            hiddenByMacOS: macOSHidesItemIDs
+        )
     }
 
     /// Applies a drag in the Settings list.
@@ -194,6 +218,11 @@ final class SettingsModel {
     var showInMenuBar: Bool {
         get { settings.showInMenuBar }
         set { settings.showInMenuBar = newValue }
+    }
+
+    var searchHotKey: HotKey? {
+        get { settings.searchHotKey }
+        set { settings.searchHotKey = newValue }
     }
 
     var launchAtLogin: Bool {

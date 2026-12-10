@@ -376,3 +376,61 @@ pid_t ICEMenuBarAgentPress(NSString *bundle, NSArray<NSString *> *identifiers) {
     CFRelease(item);
     return pid;
 }
+
+static NSUInteger ICECountItemsInElement(CFTypeRef element, pid_t agentPID, NSString *bundle,
+                                          NSUInteger depth, NSUInteger *budget, pid_t * _Nullable ownerPID) {
+    if (depth > 4 || *budget == 0) return 0;
+    (*budget)--;
+    pid_t pid = 0;
+    if (ICEReader->getPid(element, &pid) == kAXErrorSuccess && pid > 0 && pid != agentPID) {
+        NSDictionary *app = ICEReader->appForPid(pid);
+        NSString *owner = app[@"bundle"];
+        if (owner && [owner isEqualToString:bundle]) {
+            if (ownerPID && *ownerPID == 0) *ownerPID = pid;
+            return 1;
+        }
+        return 0;
+    }
+    NSUInteger count = 0;
+    for (id child in ICEChildren(element)) {
+        count += ICECountItemsInElement((__bridge CFTypeRef)child, agentPID, bundle, depth + 1, budget, ownerPID);
+    }
+    return count;
+}
+
+static NSUInteger ICECountItemsInRoot(CFTypeRef root, pid_t agentPID, NSString *bundle, pid_t * _Nullable ownerPID) {
+    if (ownerPID) *ownerPID = 0;
+    NSUInteger maxCount = 0;
+    for (id window in ICEChildren(root)) {
+        CFTypeRef element = (__bridge CFTypeRef)window;
+        id role = ICEAttribute(element, kAXRoleAttribute);
+        if (![role isKindOfClass:NSString.class] || ![role isEqualToString:@"AXWindow"]) continue;
+        NSUInteger budget = 256;
+        NSUInteger count = ICECountItemsInElement(element, agentPID, bundle, 0, &budget, ownerPID);
+        if (count > maxCount) maxCount = count;
+    }
+    return maxCount;
+}
+
+NSUInteger ICEMenuBarAgentItemCount(NSString *bundle, pid_t * _Nullable ownerPID) {
+    if (ownerPID) *ownerPID = 0;
+    if (!AXIsProcessTrusted() || !bundle.length) return 0;
+    NSRunningApplication *agent = [NSRunningApplication
+        runningApplicationsWithBundleIdentifier:@"com.apple.MenuBarAgent"].firstObject;
+    if (!agent) return 0;
+    AXUIElementRef root = AXUIElementCreateApplication(agent.processIdentifier);
+    AXUIElementSetMessagingTimeout(root, 0.1);
+    NSUInteger count = ICECountItemsInRoot(root, agent.processIdentifier, bundle, ownerPID);
+    CFRelease(root);
+    return count;
+}
+
+NSUInteger ICEMenuBarAgentItemCountInFakeTree(
+    NSDictionary *root, NSDictionary<NSNumber *, NSDictionary *> *apps, NSString *bundle, pid_t * _Nullable ownerPID) {
+    ICEFakeApps = apps;
+    ICEReader = &ICEFakeReader;
+    NSUInteger count = ICECountItemsInRoot((__bridge CFTypeRef)root, ICEFakeAgentPID, bundle, ownerPID);
+    ICEReader = &ICERealReader;
+    ICEFakeApps = nil;
+    return count;
+}

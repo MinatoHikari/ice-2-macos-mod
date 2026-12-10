@@ -538,6 +538,34 @@ struct MenuBarAgentWalkTests {
         let group: [String: Any] = ["AXChildren": [app, clock], "errors": ["AXIdentifier": failure(.attributeUnsupported)]]
         #expect(walk([window([group])]).complete)
     }
+
+    @Test func perWindowMaxCountDetectsMultiItemAppsWithoutDoubleCountingDisplays() {
+        let multiApps: [NSNumber: [AnyHashable: Any]] = [
+            42: ["bundle": "com.example.app", "name": "App"],
+            99: ["bundle": "eu.exelban.Stats", "name": "Stats"],
+        ]
+        let statsItem: [String: Any] = ["pid": 99]
+        let singleDisplayTree: [String: Any] = [
+            "AXChildren": [
+                window([["AXChildren": [app, statsItem, statsItem, statsItem, clock]]]),
+            ]
+        ]
+        var owner: pid_t = 0
+        let statsCount = ICEMenuBarAgentItemCountInFakeTree(singleDisplayTree, multiApps, "eu.exelban.Stats", &owner)
+        #expect(statsCount == 3)
+        #expect(owner == 99)
+
+        // Two displays each showing one item for com.example.app -> per-display max is still 1.
+        let dualDisplayTree: [String: Any] = [
+            "AXChildren": [
+                window([["AXChildren": [app, clock]]]),
+                window([["AXChildren": [app, clock]]]),
+            ]
+        ]
+        let singleAppCount = ICEMenuBarAgentItemCountInFakeTree(dualDisplayTree, multiApps, "com.example.app", &owner)
+        #expect(singleAppCount == 1)
+        #expect(owner == 42)
+    }
 }
 
 /// Stands in for MenuBarAgent: hands out the queued snapshots (the last one repeats) and

@@ -75,8 +75,11 @@ final class MenuBarController {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var activationTimeout: Task<Void, Never>?
     @ObservationIgnored private var isRefreshing = false
-    /// The hidden item shown while its menu is open, from the Ice Bar.
+    /// The hidden item shown while its menu is open, from the Ice Bar or Quick Search.
     @ObservationIgnored private var revealing: String?
+    /// True when revealing an app that macOS drops under any assertion (requires releasing it).
+    @ObservationIgnored private var isRevealingMacOSHidden = false
+    @ObservationIgnored private var revealDismissRequested = false
     @ObservationIgnored private var revealTask: Task<Void, Never>?
     @ObservationIgnored private var macOSHiddenApps = MacOSHiddenApps()
     /// When the assertion last took effect or went away, so a read can wait for items to settle.
@@ -137,6 +140,7 @@ final class MenuBarController {
     func sleep() {
         isSuspendedForSleep = true
         cancelRecheck()
+        cancelReveal()
         restore()
     }
 
@@ -157,6 +161,7 @@ final class MenuBarController {
         isStopped = true
         cancellables.removeAll()
         cancelRecheck()
+        cancelReveal()
         restore()
     }
 
@@ -204,7 +209,7 @@ final class MenuBarController {
             runningBefore: runningBefore,
             runningAfter: Self.runningProcesses(runningApps),
             alive: Set(runningApps.map(Self.process)),
-            hidden: model.settings.hidden,
+            hidden: model.settings.allHidden,
             learned: Set(model.settings.rememberedAppsMacOSHides.keys),
             settled: Self.settledProcesses(runningApps)
         ))
@@ -292,11 +297,17 @@ final class MenuBarController {
             model.recordAppsMacOSHides(learned: [:], forgotten: stale)
             return
         }
+        // Temporarily release the assertion when revealing an item macOS drops under assertions.
+        guard !isRevealingMacOSHidden else {
+            model.setPausedFor([])
+            apply(nil)
+            return
+        }
         let pausing = model.settings.appsThatPauseHiding(runningBuilds: builds, suspects: suspects)
-        let hiding = HidingPolicy.configuration(hidden: model.settings.hidden, runningBundles: running, revealing: revealing)
+        let hiding = HidingPolicy.configuration(hidden: model.settings.allHidden, runningBundles: running, revealing: revealing)
         model.setPausedFor(hiding == nil ? [] : pausing)
         apply(HidingPolicy.configuration(
-            hidden: model.settings.hidden,
+            hidden: model.settings.allHidden,
             runningBundles: running,
             revealing: revealing,
             pausingFor: pausing
@@ -471,12 +482,29 @@ final class MenuBarController {
 
     // MARK: Reveal
 
-    /// Opens a hidden item's menu from the Ice Bar: allows the item (it reappears in about
-    /// 65 ms), presses it in MenuBarAgent's tree so its own menu opens at its place in the
-    /// menu bar, and hides it again once that menu closes.
-    func reveal(_ item: MenuBarItem) {
+    /// Opens a menu bar item chosen from Quick Search, revealing it first when hidden.
+    func openOrReveal(_ item: MenuBarItem, status: SearchableMenuBarItem.Status) {
+        switch status {
+        case .shown:
+            let bundle = item.bundleIdentifier
+            let identifiers = item.systemIdentifiers
+            Task.detached(priority: .userInitiated) {
+                ICEMenuBarAgentPress(bundle, identifiers)
+            }
+        case .hidden, .alwaysHidden:
+            reveal(item)
+        case .hiddenByMacOS:
+            reveal(item, releaseAssertion: true)
+        }
+    }
+
+    /// Opens a hidden item's menu from the Ice Bar or Quick Search: allows the item (it reappears
+    /// in about 65 ms), presses it for single-item apps (or displays all icons for multi-item
+    /// apps such as Stats), and hides it again once the user finishes.
+    func reveal(_ item: MenuBarItem, releaseAssertion: Bool = false) {
         revealTask?.cancel()
         revealing = item.id
+        isRevealingMacOSHidden = releaseAssertion
         synchronize()
         revealTask = Task { [weak self] in
             await self?.pressRevealedItem(item)
@@ -484,63 +512,155 @@ final class MenuBarController {
                 return
             }
             self.revealing = nil
+            self.isRevealingMacOSHidden = false
             self.synchronize()
         }
+    }
+
+    private func cancelReveal() {
+        revealTask?.cancel()
+        revealTask = nil
+        revealing = nil
+        isRevealingMacOSHidden = false
+        revealDismissRequested = false
     }
 
     private func pressRevealedItem(_ item: MenuBarItem) async {
         let bundle = item.bundleIdentifier
         let identifiers = item.systemIdentifiers
-        // The item needs a moment to reappear; retry until it is in the tree.
         let deadline = ContinuousClock.now + .milliseconds(1500)
         var owner: pid_t = 0
-        while owner == 0, ContinuousClock.now < deadline, !Task.isCancelled {
-            try? await Task.sleep(for: .milliseconds(80))
-            owner = await Task.detached(priority: .userInitiated) {
-                ICEMenuBarAgentPress(bundle, identifiers)
-            }.value
+        var isMultiItem = false
+
+        if let bundle {
+            var count: UInt = 0
+            while count == 0, ContinuousClock.now < deadline, !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(80))
+                let result: (count: UInt, pid: pid_t) = await Task.detached(priority: .userInitiated) {
+                    var pid: pid_t = 0
+                    let itemCount = ICEMenuBarAgentItemCount(bundle, &pid)
+                    return (itemCount, pid)
+                }.value
+                count = result.count
+                owner = result.pid
+            }
+            guard count > 0, owner != 0 else {
+                logger.notice("Could not find \(item.id, privacy: .public) to open its menu")
+                return
+            }
+            isMultiItem = count > 1
+            if !isMultiItem {
+                _ = await Task.detached(priority: .userInitiated) {
+                    ICEMenuBarAgentPress(bundle, [])
+                }.value
+            }
+        } else {
+            while owner == 0, ContinuousClock.now < deadline, !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(80))
+                owner = await Task.detached(priority: .userInitiated) {
+                    ICEMenuBarAgentPress(nil, identifiers)
+                }.value
+            }
+            guard owner != 0 else {
+                logger.notice("Could not find \(item.id, privacy: .public) to open its menu")
+                return
+            }
         }
-        guard owner != 0 else {
-            logger.notice("Could not find \(item.id, privacy: .public) to open its menu")
-            return
-        }
+
         // A system item's menu can belong to Control Center rather than the element's owner.
         var owners: Set<pid_t> = [owner]
         if item.systemNumber != nil {
             owners.formUnion(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.controlcenter")
                 .map(\.processIdentifier))
         }
-        await waitForMenuToClose(ownedBy: owners)
+        await waitForRevealSessionToEnd(ownedBy: owners, isMultiItem: isMultiItem)
     }
 
-    /// Waits up to two seconds for a menu to open, then for as long as it stays open (at most
-    /// two minutes, so an item never stays shown for good).
-    private func waitForMenuToClose(ownedBy owners: Set<pid_t>) async {
-        var opened = false
-        let start = ContinuousClock.now
+    /// Keeps the revealed item(s) visible while any menu/popover is open or the mouse hovers
+    /// over the menu bar, and re-hides after the appropriate grace period or an outside click / Esc.
+    private func waitForRevealSessionToEnd(ownedBy owners: Set<pid_t>, isMultiItem: Bool) async {
+        revealDismissRequested = false
+        var monitors = [Any]()
+        if let global = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown],
+            handler: { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.recordRevealOutsideClickIfNeeded(owners: owners)
+                }
+            }
+        ) {
+            monitors.append(global)
+        }
+        if let local = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .leftMouseDown, .rightMouseDown],
+            handler: { [weak self] event in
+                MainActor.assumeIsolated {
+                    if event.type == .keyDown {
+                        if event.keyCode == 53 { // Escape
+                            self?.revealDismissRequested = true
+                        }
+                    } else {
+                        self?.recordRevealOutsideClickIfNeeded(owners: owners)
+                    }
+                }
+                return event
+            }
+        ) {
+            monitors.append(local)
+        }
+        defer {
+            monitors.forEach(NSEvent.removeMonitor)
+            revealDismissRequested = false
+        }
+
+        var state = RevealSessionState(isMultiItem: isMultiItem, startedAt: .now)
         while !Task.isCancelled {
-            let open = Self.hasMenuWindow(ownedBy: owners)
-            if open {
-                opened = true
-            }
-            let elapsed = ContinuousClock.now - start
-            if opened ? !open : elapsed > .seconds(2) {
+            let menuOpen = Self.hasMenuWindow(ownedBy: owners)
+            let inMenuBar = Self.isCocoaPointInMenuBar(NSEvent.mouseLocation)
+            let outsideTrigger = revealDismissRequested
+            revealDismissRequested = false
+            if state.shouldDismiss(
+                now: .now,
+                menuOpen: menuOpen,
+                mouseInMenuBar: inMenuBar,
+                outsideClickOrEscape: outsideTrigger
+            ) {
                 return
             }
-            if elapsed > .seconds(120) {
-                return
-            }
-            try? await Task.sleep(for: .milliseconds(150))
+            try? await Task.sleep(for: .milliseconds(120))
         }
     }
 
-    /// Whether one of `owners` has a window at menu level or above on screen. Window owners
-    /// and levels need no Screen Recording permission.
-    private static func hasMenuWindow(ownedBy owners: Set<pid_t>) -> Bool {
+    private func recordRevealOutsideClickIfNeeded(owners: Set<pid_t>) {
+        let cocoaPoint = NSEvent.mouseLocation
+        if !Self.isCocoaPointInMenuBar(cocoaPoint),
+           !Self.hasMenuWindow(ownedBy: owners, containingCocoaPoint: cocoaPoint) {
+            revealDismissRequested = true
+        }
+    }
+
+    /// Checks whether a Cocoa screen point (`NSEvent.mouseLocation`) sits inside any screen's menu bar.
+    private static func isCocoaPointInMenuBar(_ point: NSPoint) -> Bool {
+        NSScreen.screens.contains { screen in
+            let frame = screen.frame
+            return point.x >= frame.minX && point.x <= frame.maxX
+                && point.y >= frame.maxY - 60 && point.y <= frame.maxY
+        }
+    }
+
+    /// Whether one of `owners` has a menu, popover, or floating panel on screen.
+    /// Window owners, levels, and bounds need no Screen Recording permission.
+    private static func hasMenuWindow(
+        ownedBy owners: Set<pid_t>,
+        containingCocoaPoint cocoaPoint: NSPoint? = nil
+    ) -> Bool {
         guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
             return false
         }
-        let menuLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        let popUpLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        let floatingLevel = Int(CGWindowLevelForKey(.floatingWindow))
+        let quartzPoint = cocoaPoint.flatMap(quartzPoint(fromCocoaPoint:))
+
         return windows.contains { window in
             guard
                 let pid = window[kCGWindowOwnerPID as String] as? pid_t, owners.contains(pid),
@@ -548,8 +668,38 @@ final class MenuBarController {
             else {
                 return false
             }
-            return layer >= menuLevel
+            let bounds = window[kCGWindowBounds as String] as? [String: CGFloat]
+            let isMenuOrPopover: Bool
+            if layer >= popUpLevel {
+                isMenuOrPopover = true
+            } else if layer >= floatingLevel, let bounds {
+                let width = bounds["Width"] ?? 0
+                let height = bounds["Height"] ?? 0
+                isMenuOrPopover = width > 40 && height > 40
+            } else {
+                isMenuOrPopover = false
+            }
+            guard isMenuOrPopover else {
+                return false
+            }
+            if let quartzPoint {
+                guard let bounds,
+                      let x = bounds["X"], let y = bounds["Y"],
+                      let width = bounds["Width"], let height = bounds["Height"] else {
+                    return false
+                }
+                let rect = CGRect(x: x, y: y, width: width, height: height)
+                return rect.contains(quartzPoint)
+            }
+            return true
         }
+    }
+
+    private static func quartzPoint(fromCocoaPoint point: NSPoint) -> CGPoint? {
+        guard let primaryHeight = NSScreen.screens.first?.frame.height else {
+            return nil
+        }
+        return CGPoint(x: point.x, y: primaryHeight - point.y)
     }
 
     private func apply(_ desired: HidingPolicy.Configuration?) {

@@ -32,6 +32,12 @@ NSArray<NSDictionary<NSString *, NSString *> *> *ICEMenuBarAgentSnapshotOfFakeTr
 /// (a system item), which opens its menu. Returns the pressed element's process id, or 0 when
 /// no such item is on screen.
 pid_t ICEMenuBarAgentPress(NSString * _Nullable bundle, NSArray<NSString *> *identifiers);
+/// Returns the maximum number of menu bar items owned by `bundle` on any single display
+/// (to avoid double-counting on multi-display setups). Optionally outputs the owning process id.
+NSUInteger ICEMenuBarAgentItemCount(NSString *bundle, pid_t * _Nullable ownerPID);
+/// For tests: counts `bundle`'s items in a fake AX tree using the same per-window max logic.
+NSUInteger ICEMenuBarAgentItemCountInFakeTree(
+    NSDictionary *root, NSDictionary<NSNumber *, NSDictionary *> *apps, NSString *bundle, pid_t * _Nullable ownerPID);
 /// Whether the accessibility element at `point` (or one of its children) has `identifier`.
 BOOL ICEMenuBarAgentElementHasIdentifier(CGPoint point, NSString *identifier);
 NS_ASSUME_NONNULL_END

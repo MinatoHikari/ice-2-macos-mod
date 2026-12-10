@@ -35,12 +35,14 @@ struct IceSettingsTests {
     @Test func aStoredValueWithoutShowInMenuBarShowsTheIcon() throws {
         let (defaults, suite) = ScratchDefaults.make(label: "IceSettings")
         defer { ScratchDefaults.destroy(suite) }
-        // What a 3.0.0 build before this setting saved: no `showInMenuBar` key at all.
+        // What a 3.0.0 build before this setting saved: no `showInMenuBar`, `alwaysHidden`, or `searchHotKey`.
         defaults.set(Data(#"{"launchAtLogin":false,"hidden":["system:6"],"order":["system:6"]}"#.utf8), forKey: "settings.v1")
 
         let loaded = DragonSettingsStore(suiteName: suite, defaultValue: IceSettings()).load()
 
         #expect(loaded.showInMenuBar)
+        #expect(loaded.alwaysHidden.isEmpty)
+        #expect(loaded.searchHotKey == nil)
         #expect(loaded.hidden == ["system:6"], "the stored keys survive the missing one")
     }
 
@@ -50,9 +52,11 @@ struct IceSettingsTests {
         let store = DragonSettingsStore(suiteName: suite, defaultValue: IceSettings())
         var settings = IceSettings()
         settings.hidden = ["bundle:com.getdropbox.dropbox", "system:1"]
-        settings.order = ["bundle:com.getdropbox.dropbox", "system:1", "system:6"]
+        settings.alwaysHidden = ["bundle:eu.exelban.Stats"]
+        settings.order = ["bundle:com.getdropbox.dropbox", "bundle:eu.exelban.Stats", "system:1", "system:6"]
         settings.names = ["bundle:com.getdropbox.dropbox": "Dropbox"]
         settings.showInMenuBar = false
+        settings.searchHotKey = HotKey(keyCode: 49, modifiers: 2048)
 
         store.save(settings)
 

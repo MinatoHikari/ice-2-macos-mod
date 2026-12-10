@@ -15,13 +15,21 @@ struct GeneralPane: SettingsPane {
     let systemImage = "gearshape"
     let model: SettingsModel
     let menuBar: MenuBarController
+    var onHotKeyRecordingChange: (Bool) -> Void = { _ in }
 
-    var paneBody: some View { GeneralPaneView(model: model, menuBar: menuBar) }
+    var paneBody: some View {
+        GeneralPaneView(
+            model: model,
+            menuBar: menuBar,
+            onHotKeyRecordingChange: onHotKeyRecordingChange
+        )
+    }
 }
 
 private struct GeneralPaneView: View {
     @Bindable var model: SettingsModel
     let menuBar: MenuBarController
+    let onHotKeyRecordingChange: (Bool) -> Void
 
     var body: some View {
         DragonForm {
@@ -47,6 +55,20 @@ private struct GeneralPaneView: View {
                 Toggle(L("app.general.showInMenuBar"), isOn: $model.showInMenuBar)
             } footer: {
                 Text(L("app.general.showInMenuBarHint"))
+            }
+            DragonSection {
+                Text(L("app.general.quickSearch"))
+            } content: {
+                HStack {
+                    Text(L("app.general.quickSearch.shortcut"))
+                    Spacer()
+                    HotKeyRecorderView(
+                        hotKey: $model.searchHotKey,
+                        onRecordingChange: onHotKeyRecordingChange
+                    )
+                }
+            } footer: {
+                Text(L("app.general.quickSearch.hint"))
             }
             // The note is the section's footer: wrapping the section in a modifier hides it from
             // the Form, which then draws the header inside the box.
@@ -116,11 +138,12 @@ private struct ItemRow: View {
                     .help(L("app.general.items.forgetHelp"))
             }
             Picker(ItemAppearance.name(for: item), selection: Binding(
-                get: { model.isHidden(item) },
-                set: { model.setHidden($0, for: item) }
+                get: { model.visibility(for: item) },
+                set: { model.setVisibility($0, for: item) }
             )) {
-                Text(L("app.general.items.show")).tag(false)
-                Text(L("app.general.items.hide")).tag(true)
+                Text(L("app.general.items.show")).tag(IceSettings.ItemVisibility.show)
+                Text(L("app.general.items.hide")).tag(IceSettings.ItemVisibility.hide)
+                Text(L("app.general.items.alwaysHide")).tag(IceSettings.ItemVisibility.alwaysHide)
             }
             .pickerStyle(.segmented)
             .labelsHidden()

@@ -25,16 +25,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var menuBar = MenuBarController(model: model)
     private let updates = UpdatesManager()
     private let selection = SettingsSelection()
+    private let hotKeys = GlobalHotKeyManager()
     private var statusItem: NSStatusItem?
     private lazy var iceBar = IceBarPanel(model: model) { [menuBar] item in
         menuBar.reveal(item)
+    }
+    private lazy var searchPanel = SearchPanel(model: model) { [menuBar] entry in
+        menuBar.openOrReveal(entry.item, status: entry.status)
     }
 
     private lazy var settingsController = DragonSettingsWindowController(
         title: String(format: L("app.settings.windowTitle"), Constants.displayName),
         rootView: SettingsRoot(
-            panes: { [model, menuBar, updates, selection] in
-                SettingsPanes.panes(model: model, menuBar: menuBar, updater: updates.updater, selection: selection)
+            panes: { [model, menuBar, updates, selection, hotKeys] in
+                SettingsPanes.panes(
+                    model: model,
+                    menuBar: menuBar,
+                    updater: updates.updater,
+                    selection: selection,
+                    onHotKeyRecordingChange: { [weak hotKeys] recording in
+                        hotKeys?.setSuspended(recording)
+                    }
+                )
             },
             selection: selection
         )
@@ -59,6 +71,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updates.performSetup()
         installStatusItem()
         menuBar.start()
+        model.onSearchHotKeyChange = { [weak self] in self?.registerSearchHotKey() }
+        registerSearchHotKey()
         if !AXIsProcessTrusted() {
             showSettings(pane: "permissions")
         } else if !model.showInMenuBar {
@@ -69,7 +83,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         // Quitting must never leave items hidden with no Ice to show them again.
+        hotKeys.unregister()
+        searchPanel.hide()
         menuBar.quit()
+    }
+
+    private func registerSearchHotKey() {
+        hotKeys.register(model.searchHotKey) { [weak self] in
+            guard let self else {
+                return
+            }
+            self.iceBar.hide()
+            self.searchPanel.toggle()
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -114,6 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             // macOS 27 reports the status item's window frame as zero, so the click location
             // is the best measure of where the icon is.
+            searchPanel.hide()
             iceBar.toggle(anchorX: NSEvent.mouseLocation.x)
         }
     }

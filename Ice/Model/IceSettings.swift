@@ -38,6 +38,46 @@ struct IceSettings: Codable, Equatable, Sendable {
     /// signature, see `MenuBarController.build(of:)`). Remembered across launches, because once
     /// Ice hides it can no longer see a newly launched one; forgotten when the build changes.
     var appsMacOSHides: [String: String] = [:]
+
+    /// The ids of items that are completely hidden: hidden from both the menu bar and the Ice Bar,
+    /// yet still searchable and openable via Quick Search.
+    var alwaysHidden: Set<String> = []
+
+    /// The global keyboard shortcut that opens the Quick Search panel, or nil when unassigned.
+    var searchHotKey: HotKey? = nil
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = IceSettings()
+        launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? defaults.launchAtLogin
+        language = try container.decodeIfPresent(String.self, forKey: .language)
+        showInMenuBar = try container.decodeIfPresent(Bool.self, forKey: .showInMenuBar) ?? defaults.showInMenuBar
+        hidden = try container.decodeIfPresent(Set<String>.self, forKey: .hidden) ?? defaults.hidden
+        order = try container.decodeIfPresent([String].self, forKey: .order) ?? defaults.order
+        names = try container.decodeIfPresent([String: String].self, forKey: .names) ?? defaults.names
+        pausesHidingForAppsMacOSHides = try container.decodeIfPresent(Bool.self, forKey: .pausesHidingForAppsMacOSHides)
+            ?? defaults.pausesHidingForAppsMacOSHides
+        appsMacOSHides = try container.decodeIfPresent([String: String].self, forKey: .appsMacOSHides) ?? defaults.appsMacOSHides
+        alwaysHidden = try container.decodeIfPresent(Set<String>.self, forKey: .alwaysHidden) ?? defaults.alwaysHidden
+        searchHotKey = try container.decodeIfPresent(HotKey.self, forKey: .searchHotKey)
+    }
+}
+
+/// An item available in the Quick Search panel along with its current visibility status.
+struct SearchableMenuBarItem: Identifiable, Equatable, Hashable, Sendable {
+    enum Status: Equatable, Hashable, Sendable {
+        case shown
+        case hidden
+        case alwaysHidden
+        case hiddenByMacOS
+    }
+
+    let item: MenuBarItem
+    let status: Status
+
+    var id: String { item.id }
 }
 
 // MARK: Language
@@ -58,6 +98,21 @@ extension IceSettings {
 // MARK: Items
 
 extension IceSettings {
+    /// How a menu bar item is displayed.
+    enum ItemVisibility: Int, CaseIterable, Equatable, Hashable, Sendable {
+        /// Visible in the menu bar.
+        case show
+        /// Hidden from the menu bar, shown in the Ice Bar.
+        case hide
+        /// Hidden from both the menu bar and the Ice Bar; accessible via Quick Search.
+        case alwaysHide
+    }
+
+    /// Every item id hidden from the menu bar (`hidden` plus `alwaysHidden`).
+    var allHidden: Set<String> {
+        hidden.union(alwaysHidden)
+    }
+
     /// Adds newly discovered items to the end of the order (they start as Show) and records
     /// each app's current name.
     mutating func merge(discovered: [MenuBarItem]) {
@@ -72,10 +127,10 @@ extension IceSettings {
         }
     }
 
-    /// The items Settings lists, in order: everything on screen now, plus hidden items whose
-    /// app isn't running so they can still be shown again, plus the items macOS hides on its
-    /// own (`hiddenByMacOS`, see ``MacOSHiddenApps``). A shown app that quit drops out of the
-    /// list but keeps its place in the order for when it returns.
+    /// The items Settings lists, in order: everything on screen now, plus hidden or always-hidden
+    /// items whose app isn't running so they can still be shown again, plus the items macOS hides
+    /// on its own (`hiddenByMacOS`, see ``MacOSHiddenApps``). A shown app that quit drops out of
+    /// the list but keeps its place in the order for when it returns.
     func listedItems(discovered: [MenuBarItem], hiddenByMacOS: Set<String> = []) -> [MenuBarItem] {
         let present = Dictionary(discovered.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         // An app macOS hides may never have been on screen for Ice to order it.
@@ -84,32 +139,82 @@ extension IceSettings {
             if let item = present[id] {
                 return item
             }
-            guard hidden.contains(id) || hiddenByMacOS.contains(id) else {
+            guard hidden.contains(id) || alwaysHidden.contains(id) || hiddenByMacOS.contains(id) else {
                 return nil
             }
             return MenuBarItem(id: id, name: names[id] ?? "")
         }
     }
 
-    /// What the Ice Bar shows: the hidden items, in order, that still have something to open.
-    /// Hidden items are absent from MenuBarAgent's tree, so for an app the sign is that it is
-    /// running; a system item is always there.
+    /// What the Ice Bar shows: the hidden items (excluding always-hidden items), in order, that
+    /// still have something to open. Hidden items are absent from MenuBarAgent's tree, so for an
+    /// app the sign is that it is running; a system item is always there.
     func iceBarItems(discovered: [MenuBarItem], runningBundles: Set<String>) -> [MenuBarItem] {
         listedItems(discovered: discovered).filter { item in
-            hidden.contains(item.id) && item.bundleIdentifier.map(runningBundles.contains) ?? true
+            hidden.contains(item.id)
+                && !alwaysHidden.contains(item.id)
+                && item.bundleIdentifier.map(runningBundles.contains) ?? true
+        }
+    }
+
+    /// Every active menu bar item available to Quick Search: items on screen right now plus
+    /// running hidden, always-hidden, and macOS-hidden items (and all system items).
+    func searchableItems(
+        discovered: [MenuBarItem],
+        runningBundles: Set<String>,
+        hiddenByMacOS: Set<String> = []
+    ) -> [SearchableMenuBarItem] {
+        let presentIDs = Set(discovered.map(\.id))
+        return listedItems(discovered: discovered, hiddenByMacOS: hiddenByMacOS).compactMap { item in
+            let isAvailable = presentIDs.contains(item.id)
+                || item.bundleIdentifier.map(runningBundles.contains) ?? true
+            guard isAvailable else {
+                return nil
+            }
+            let status: SearchableMenuBarItem.Status
+            if alwaysHidden.contains(item.id) {
+                status = .alwaysHidden
+            } else if hidden.contains(item.id) {
+                status = .hidden
+            } else if hiddenByMacOS.contains(item.id) {
+                status = .hiddenByMacOS
+            } else {
+                status = .shown
+            }
+            return SearchableMenuBarItem(item: item, status: status)
+        }
+    }
+
+    func visibility(for id: String) -> ItemVisibility {
+        if alwaysHidden.contains(id) {
+            return .alwaysHide
+        }
+        if hidden.contains(id) {
+            return .hide
+        }
+        return .show
+    }
+
+    mutating func setVisibility(_ visibility: ItemVisibility, for id: String) {
+        switch visibility {
+        case .show:
+            hidden.remove(id)
+            alwaysHidden.remove(id)
+        case .hide:
+            hidden.insert(id)
+            alwaysHidden.remove(id)
+        case .alwaysHide:
+            alwaysHidden.insert(id)
+            hidden.remove(id)
         }
     }
 
     func isHidden(_ id: String) -> Bool {
-        hidden.contains(id)
+        allHidden.contains(id)
     }
 
     mutating func setHidden(_ isHidden: Bool, for id: String) {
-        if isHidden {
-            hidden.insert(id)
-        } else {
-            hidden.remove(id)
-        }
+        setVisibility(isHidden ? .hide : .show, for: id)
     }
 }
 
@@ -157,7 +262,7 @@ extension IceSettings {
         }
         let learned = rememberedAppsMacOSHides.compactMap { bundle, build in runningBuilds[bundle] == build ? bundle : nil }
         return Set(learned).union(suspects.intersection(runningBuilds.keys))
-            .filter { !hidden.contains("bundle:\($0)") && !MacOSHiddenApps.isIce($0) }
+            .filter { !allHidden.contains("bundle:\($0)") && !MacOSHiddenApps.isIce($0) }
     }
 }
 
@@ -208,5 +313,7 @@ extension IceSettings {
         ("hidden", "app.backup.contents.hidden"),
         ("order", "app.backup.contents.order"),
         ("pausesHidingForAppsMacOSHides", "app.backup.contents.pausesHidingForAppsMacOSHides"),
+        ("alwaysHidden", "app.backup.contents.alwaysHidden"),
+        ("searchHotKey", "app.backup.contents.searchHotKey"),
     ]
 }

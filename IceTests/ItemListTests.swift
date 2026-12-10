@@ -88,4 +88,31 @@ struct ItemListTests {
 
         #expect(ids == [stats.id, wifi.id])
     }
+
+    @Test func alwaysHiddenItemsStayOutOfMenuBarAndIceBarButRemainListed() {
+        var settings = IceSettings()
+        settings.merge(discovered: [dropbox, stats, wifi])
+        settings.setVisibility(.hide, for: dropbox.id)
+        settings.setVisibility(.alwaysHide, for: stats.id)
+        settings.setVisibility(.alwaysHide, for: wifi.id)
+
+        #expect(settings.visibility(for: stats.id) == .alwaysHide)
+        #expect(settings.isHidden(stats.id))
+        #expect(settings.allHidden == [dropbox.id, stats.id, wifi.id])
+
+        // Always-hidden items stay in Settings even when not running.
+        #expect(settings.listedItems(discovered: []).map(\.id) == [dropbox.id, stats.id, wifi.id])
+
+        // Ice Bar excludes always-hidden items.
+        let iceBarIDs = settings.iceBarItems(
+            discovered: [],
+            runningBundles: ["com.getdropbox.dropbox", "eu.exelban.Stats"]
+        ).map(\.id)
+        #expect(iceBarIDs == [dropbox.id])
+
+        // Switching back to Show removes from both sets.
+        settings.setVisibility(.show, for: stats.id)
+        #expect(!settings.isHidden(stats.id))
+        #expect(settings.visibility(for: stats.id) == .show)
+    }
 }
