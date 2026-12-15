@@ -35,13 +35,13 @@ struct IceSettingsTests {
     @Test func aStoredValueWithoutShowInMenuBarShowsTheIcon() throws {
         let (defaults, suite) = ScratchDefaults.make(label: "IceSettings")
         defer { ScratchDefaults.destroy(suite) }
-        // What a 3.0.0 build before this setting saved: no `showInMenuBar`, `alwaysHidden`, or `searchHotKey`.
+        // What a 3.0.0 build before this setting saved: no `showInMenuBar`, `invisible`, or `searchHotKey`.
         defaults.set(Data(#"{"launchAtLogin":false,"hidden":["system:6"],"order":["system:6"]}"#.utf8), forKey: "settings.v1")
 
         let loaded = DragonSettingsStore(suiteName: suite, defaultValue: IceSettings()).load()
 
         #expect(loaded.showInMenuBar)
-        #expect(loaded.alwaysHidden.isEmpty)
+        #expect(loaded.invisible.isEmpty)
         #expect(loaded.searchHotKey == nil)
         #expect(loaded.hidden == ["system:6"], "the stored keys survive the missing one")
     }
@@ -52,7 +52,7 @@ struct IceSettingsTests {
         let store = DragonSettingsStore(suiteName: suite, defaultValue: IceSettings())
         var settings = IceSettings()
         settings.hidden = ["bundle:com.getdropbox.dropbox", "system:1"]
-        settings.alwaysHidden = ["bundle:eu.exelban.Stats"]
+        settings.setVisibility(.invisible, for: "bundle:eu.exelban.Stats")
         settings.order = ["bundle:com.getdropbox.dropbox", "bundle:eu.exelban.Stats", "system:1", "system:6"]
         settings.names = ["bundle:com.getdropbox.dropbox": "Dropbox"]
         settings.showInMenuBar = false
@@ -61,6 +61,62 @@ struct IceSettingsTests {
         store.save(settings)
 
         #expect(store.load() == settings)
+    }
+
+    @Test func legacyAlwaysHiddenMigratesIntoInvisible() {
+        let (defaults, suite) = ScratchDefaults.make(label: "IceSettings")
+        defer { ScratchDefaults.destroy(suite) }
+        defaults.set(
+            Data(#"{"hidden":["system:1"],"alwaysHidden":["bundle:eu.exelban.Stats"]}"#.utf8),
+            forKey: "settings.v1"
+        )
+
+        let loaded = DragonSettingsStore(suiteName: suite, defaultValue: IceSettings()).load()
+
+        #expect(loaded.visibility(of: "system:1") == .hide)
+        #expect(loaded.visibility(of: "bundle:eu.exelban.Stats") == .invisible)
+    }
+
+    /// A backup is the stored value, so what round-trips through the store is what a backup keeps.
+    @Test func invisibleItemsRoundTripThroughTheStore() {
+        let (_, suite) = ScratchDefaults.make(label: "IceSettings")
+        defer { ScratchDefaults.destroy(suite) }
+        let store = DragonSettingsStore(suiteName: suite, defaultValue: IceSettings())
+        var settings = IceSettings()
+        settings.setVisibility(.invisible, for: "bundle:com.getdropbox.dropbox")
+        settings.setVisibility(.hide, for: "system:1")
+
+        store.save(settings)
+        let loaded = store.load()
+
+        #expect(loaded == settings)
+        #expect(loaded.visibility(of: "bundle:com.getdropbox.dropbox") == .invisible)
+        #expect(loaded.visibility(of: "system:1") == .hide)
+        #expect(loaded.visibility(of: "system:6") == .show)
+    }
+
+    @Test func aBackupFromBeforeInvisibleLoadsHiddenItemsAsHide() {
+        let (defaults, suite) = ScratchDefaults.make(label: "IceSettings")
+        defer { ScratchDefaults.destroy(suite) }
+        // What 3.2.0 saved: no `invisible` key at all.
+        defaults.set(Data(#"{"hidden":["system:6"],"order":["system:6"]}"#.utf8), forKey: "settings.v1")
+
+        let loaded = DragonSettingsStore(suiteName: suite, defaultValue: IceSettings()).load()
+
+        #expect(loaded.visibility(of: "system:6") == .hide)
+        #expect(loaded.invisible.isEmpty)
+    }
+
+    @Test func anInvisibleIdThatIsNoLongerHiddenReadsAsShow() {
+        let (defaults, suite) = ScratchDefaults.make(label: "IceSettings")
+        defer { ScratchDefaults.destroy(suite) }
+        // An older build set the item to Show, which clears only `hidden`.
+        defaults.set(Data(#"{"hidden":[],"invisible":["system:6"],"order":["system:6"]}"#.utf8), forKey: "settings.v1")
+
+        let loaded = DragonSettingsStore(suiteName: suite, defaultValue: IceSettings()).load()
+
+        #expect(loaded.visibility(of: "system:6") == .show)
+        #expect(!loaded.isHidden("system:6"))
     }
 }
 

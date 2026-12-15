@@ -17,7 +17,7 @@ struct MenuBarSearchTests {
         let items = [
             entry(id: "bundle:eu.exelban.Stats", name: "Stats", status: .hidden),
             entry(id: "system:6", name: "Wi-Fi", status: .shown),
-            entry(id: "bundle:com.getdropbox.dropbox", name: "Dropbox", status: .alwaysHidden),
+            entry(id: "bundle:com.getdropbox.dropbox", name: "Dropbox", status: .invisible),
         ]
 
         #expect(MenuBarSearch.filter(items, query: "", displayName: \.name) == items)
@@ -47,7 +47,7 @@ struct MenuBarSearchTests {
         #expect(filtered.map(\.id) == [mirroring.id])
     }
 
-    @Test func searchableItemsIncludesAlwaysHiddenAndExcludesNonRunningApps() {
+    @Test func searchableItemsIncludesInvisibleAndExcludesNonRunningApps() {
         var settings = IceSettings()
         let stats = MenuBarItem(id: "bundle:eu.exelban.Stats", name: "Stats")!
         let dropbox = MenuBarItem(id: "bundle:com.getdropbox.dropbox", name: "Dropbox")!
@@ -56,8 +56,8 @@ struct MenuBarSearchTests {
 
         settings.merge(discovered: [stats, dropbox, quitApp, wifi])
         settings.setVisibility(.hide, for: stats.id)
-        settings.setVisibility(.alwaysHide, for: dropbox.id)
-        settings.setVisibility(.alwaysHide, for: quitApp.id)
+        settings.setVisibility(.invisible, for: dropbox.id)
+        settings.setVisibility(.invisible, for: quitApp.id)
 
         let searchable = settings.searchableItems(
             discovered: [wifi],
@@ -67,7 +67,7 @@ struct MenuBarSearchTests {
 
         #expect(searchable.map(\.id) == [stats.id, dropbox.id, wifi.id])
         #expect(searchable[0].status == .hidden)
-        #expect(searchable[1].status == .alwaysHidden)
+        #expect(searchable[1].status == .invisible)
         #expect(searchable[2].status == .shown)
     }
 }

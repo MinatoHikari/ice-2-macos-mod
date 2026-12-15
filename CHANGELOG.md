@@ -1,5 +1,85 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Set a menu bar item to Invisible.** In Settings ▸ General ▸ Menu Bar Items, each item now has
+  Show, Hide and Invisible. An Invisible item is hidden from the menu bar and from the Ice Bar.
+  It still comes back while hiding is paused or can't run. Thanks to
+  [AdrianSimionov](https://github.com/AdrianSimionov)
+  ([#215](https://github.com/teddychan/ice-2-macos/pull/215)).
+- **Ice 2 pauses hiding while a camera is in use, so the camera indicator always shows.** While
+  Ice 2 hides anything, macOS removes the camera indicator from the menu bar. Now, while any app
+  uses a camera, your hidden items show and so does the indicator, and Settings ▸ General says
+  why. Hiding starts again when the camera turns off. If Ice 2 can't tell whether a camera is on,
+  it doesn't hide. There's no setting for this: the indicator is how you know your camera is on.
+  Thanks to [besbes](https://github.com/besbes)
+  ([#191](https://github.com/teddychan/ice-2-macos/pull/191)).
+- **Choose whether new menu bar items start shown or hidden.** Settings ▸ General ▸ Menu Bar Items
+  has a new "Default for new items" choice, Show or Hide. Show stays the default. It applies only
+  to items Ice 2 finds for the first time; items already in the list keep their choice. Thanks to
+  [maclaylq](https://github.com/maclaylq)
+  ([#192](https://github.com/teddychan/ice-2-macos/pull/192)).
+- **Hide any app's menu bar icon, running or not.** Settings ▸ General ▸ Menu Bar Items has a new
+  "Add App…" button. Pick a running app from the list, or any app with "Choose from
+  Applications…", and set it to Hide or Invisible. Ice 2 hides its icons every time it opens,
+  even when it has never seen them, as with an app that isn't running or an icon in the macOS
+  overflow. Ice 2 also hides the helper apps inside it, which is where some apps draw their icon.
+  The row says when the app isn't running or can't be found, and Remove takes it out of the list.
+  In the Ice Bar, an app macOS can't verify now says that macOS doesn't allow showing it from
+  there ([#195](https://github.com/teddychan/ice-2-macos/issues/195)).
+
+### Fixed
+
+- **Ice 2 finds an app macOS can't show when it opens after hiding started.** macOS removes the
+  icon of such an app the moment it appears while Ice 2 hides anything, so Ice 2 used to miss it
+  and the app was missing from Settings. Now, at least 10 seconds after an app without a Dock icon
+  opens with no icon in the menu bar, Ice 2 shows everything for a moment to look for its icon.
+  If macOS hides it, Ice 2 lists the app and pauses hiding while it runs, as it does for apps that
+  were open before. One look covers every app waiting, and looks are at least 5 minutes apart. An
+  app that reopens is looked at again only after a day. An app opened while Ice 2 was hiding that had
+  no icon at its first look is looked at again after 30 minutes, in case it puts one up later, at
+  most three looks in all while it runs.
+  Looks wait while the Ice Bar is open or shows an item. This check is off when "Pause hiding while an app macOS can't show is running" is
+  off ([#195](https://github.com/teddychan/ice-2-macos/issues/195)).
+- **An item you open from the Ice Bar stays shown while you use it.** A hidden item opened from
+  the Ice Bar hid again as soon as its menu closed, or after 2 seconds if it opened a popover or
+  window instead, so you had to open it again to finish a change. It now stays shown while a menu,
+  popover or window it opened is on screen, including one drawn by a helper of the app, with no
+  time limit, and hides about a second after the last one closes, so moving into a submenu doesn't
+  hide it. While it stays shown, Ice 2's check for newly opened apps waits. A window
+  that was already open doesn't keep it shown, and if nothing opens it hides after 2 seconds as
+  before. Thanks to [kendoori](https://github.com/kendoori)
+  ([#217](https://github.com/teddychan/ice-2-macos/issues/217)).
+- **Clicking the Ice icon again closes the Ice Bar.** With the Ice Bar open, a second click on the
+  Ice icon could close the bar and open it again at once, so it seemed to flicker and stay open.
+  The bar now stays closed. Thanks to [AdrianSimionov](https://github.com/AdrianSimionov)
+  ([#207](https://github.com/teddychan/ice-2-macos/pull/207)).
+- **The input menu shows your current input method.** In Settings ▸ General ▸ Menu Bar Items and
+  in the Ice Bar, the input menu showed the icon of the system helper behind it and the name
+  "Input Menu", whatever you typed with. It now shows the icon and name of the input method you
+  have selected and changes when you switch. Thanks to [maclaylq](https://github.com/maclaylq)
+  ([#194](https://github.com/teddychan/ice-2-macos/pull/194)).
+
+## 3.2.0 - 2026-12-13
+
+### Fixed
+
+- **A menu bar item keeps its row in Settings when you set it to Show.** In Settings ▸ General ▸
+  Menu Bar Items, setting a hidden item back to Show could make its row disappear for up to 15
+  seconds and come back somewhere else in the list. The row now stays where it was, and Ice 2
+  reads the menu bar again as soon as hiding settles
+  ([#216](https://github.com/teddychan/ice-2-macos/issues/216)).
+- **Launch at login stays off when you turned it off.** If Ice 2 had asked to launch at login and
+  was still waiting for your approval in System Settings, turning the setting off left that
+  request in place, and approving it later started Ice 2 at login anyway. Ice 2 now cancels the
+  waiting request when it starts.
+
+### Internal
+
+Updated to DragonKit 4.6.0, the shared toolkit behind Settings and Backup & Restore.
+
 ## 3.1.3 - 2026-12-09
 
 ### Added

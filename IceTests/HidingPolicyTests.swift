@@ -4,6 +4,7 @@
 //
 
 import ApplicationServices
+import CoreMediaIO
 import DragonKit
 import Foundation
 import Testing
@@ -61,6 +62,12 @@ struct HidingPolicyTests {
             hidden: ["system:1", "system:6"], runningBundles: running, revealing: "system:1"
         ))
         #expect(configuration.systemItems == [0, 1, 2, 3, 4, 5, 7, 8])
+    }
+
+    @Test func aCameraInUseTakesNoAssertion() {
+        #expect(HidingPolicy.configuration(
+            hidden: ["bundle:com.getdropbox.dropbox", "system:1"], runningBundles: running, cameraInUse: true
+        ) == nil)
     }
 }
 
@@ -575,6 +582,26 @@ private final class FakeMenuBarAgent: @unchecked Sendable {
     private var queue: [MenuBarAgentClient.Snapshot]
     private(set) var events: [String] = []
     var completions: [(Error?) -> Void] = []
+    /// While set, each activation confirms at once, as MenuBarAgent does; while clear, its
+    /// completion waits in `completions` for the test. Every app that launches or quits on the
+    /// Mac changes the allowed bundles and so takes a new activation, which a test can't count
+    /// on confirming by hand.
+    var confirmsActivations = false
+    /// Assertions taken and not yet invalidated.
+    private var held: Set<ObjectIdentifier> = []
+
+    /// Exactly one assertion held: hiding, with no replacement pending.
+    var isHiding: Bool {
+        lock.withLock { held.count == 1 }
+    }
+
+    /// No assertion held: nothing hidden.
+    var isShowingEverything: Bool {
+        lock.withLock { held.isEmpty }
+    }
+
+    /// The cameras, idle unless a test says otherwise.
+    let camera = FakeCamera()
 
     init(_ snapshots: [MenuBarAgentClient.Snapshot]) {
         queue = snapshots
@@ -592,20 +619,31 @@ private final class FakeMenuBarAgent: @unchecked Sendable {
         lock.withLock { events.append(event) }
     }
 
-    /// How long each read takes, so a test can act while one is in flight.
-    private var readDelay: TimeInterval = 0
+    /// While held, a read logs itself and then waits for ``releaseReads()``, so a test acts while
+    /// one is surely in flight. A fixed delay let a slow runner wake the test after the read.
+    private let gate = NSCondition()
+    private var readsHeld = false
 
-    func setReadDelay(_ delay: TimeInterval) {
-        lock.withLock { readDelay = delay }
+    func holdReads() {
+        gate.withLock { readsHeld = true }
+    }
+
+    func releaseReads() {
+        gate.withLock {
+            readsHeld = false
+            gate.broadcast()
+        }
     }
 
     private func next() -> MenuBarAgentClient.Snapshot {
-        let (snapshot, delay) = lock.withLock {
+        let snapshot = lock.withLock {
             events.append("read")
-            return (queue.count > 1 ? queue.removeFirst() : queue[0], readDelay)
+            return queue.count > 1 ? queue.removeFirst() : queue[0]
         }
-        if delay > 0 {
-            Thread.sleep(forTimeInterval: delay)
+        gate.withLock {
+            while readsHeld {
+                gate.wait()
+            }
         }
         return snapshot
     }
@@ -613,7 +651,8 @@ private final class FakeMenuBarAgent: @unchecked Sendable {
     func client(
         settle: Duration = .zero,
         recheck: Duration = .milliseconds(20),
-        backoff: Duration = .seconds(15)
+        backoff: Duration = .seconds(15),
+        appsWithoutDockIcon: [MenuBarAgentClient.BackgroundApp] = []
     ) -> MenuBarAgentClient {
         var client = MenuBarAgentClient(
             isAvailable: { true },
@@ -621,11 +660,18 @@ private final class FakeMenuBarAgent: @unchecked Sendable {
             snapshot: { [self] in next() },
             activate: { [self] _, _, completion in
                 log("activate")
-                completions.append(completion)
-                return NSObject()
+                let assertion = NSObject()
+                lock.withLock { _ = held.insert(ObjectIdentifier(assertion)) }
+                if confirmsActivations {
+                    completion(nil)
+                } else {
+                    completions.append(completion)
+                }
+                return assertion
             },
             invalidate: { [self] assertion in
-                if assertion != nil {
+                if let assertion {
+                    lock.withLock { _ = held.remove(ObjectIdentifier(assertion)) }
                     log("invalidate")
                 }
             }
@@ -634,11 +680,21 @@ private final class FakeMenuBarAgent: @unchecked Sendable {
         client.recheckDelay = recheck
         client.failureBackoff = backoff
         client.installsEventTap = false
+        client.camera = camera.hardware
+        // The test Mac's own apps never take part.
+        client.appsWithoutDockIcon = { appsWithoutDockIcon }
         return client
     }
 
     static let complete = MenuBarAgentClient.Snapshot(
         rows: [["identifier": "com.apple.menuextra.clock", "name": "Clock"]], isComplete: true
+    )
+    static let withBluetooth = MenuBarAgentClient.Snapshot(
+        rows: [
+            ["identifier": "com.apple.menuextra.clock", "name": "Clock"],
+            ["identifier": "com.apple.menuextra.bluetooth", "name": "Bluetooth"],
+        ],
+        isComplete: true
     )
     static let incomplete = MenuBarAgentClient.Snapshot(rows: [], isComplete: false, reason: "test")
 }
@@ -679,6 +735,238 @@ struct MenuBarControllerLifecycleTests {
         #expect(agent.events.first == "read")
         #expect(agent.count("read") >= 2, "a settled read came before hiding")
         controller.quit()
+    }
+
+    @Test func settingAnItemToShowKeepsItsRowAndReadsOnceHidingSettles() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let model = try makeModel(suite)
+        let clock = try #require(MenuBarItem(id: "system:1", name: ""))
+        let other = try #require(MenuBarItem(id: "bundle:com.example.other", name: "Other"))
+        model.update(discovered: [other, clock])
+        model.setHidden(true, for: other)
+        model.setHidden(true, for: clock)
+        let before = model.listedItems.map(\.id)
+        #expect(before.contains(clock.id))
+
+        let agent = FakeMenuBarAgent([FakeMenuBarAgent.complete])
+        let controller = MenuBarController(model: model, client: agent.client())
+        controller.start()
+        await waitUntil { agent.count("read") >= 1 }
+        let reads = agent.count("read")
+
+        model.setHidden(false, for: clock)
+        #expect(model.listedItems.map(\.id) == before, "the row stays at once, in place")
+        #expect(model.hasPendingShown)
+
+        await waitUntil { !model.hasPendingShown }
+        #expect(agent.count("read") > reads, "hiding settling led to a read, not the 15 s timer")
+
+        model.setHidden(true, for: clock)
+        model.setHidden(false, for: clock)
+        model.setHidden(true, for: clock)
+        #expect(!model.hasPendingShown)
+        #expect(model.listedItems.map(\.id).filter { $0 == clock.id }.count == 1)
+        controller.quit()
+    }
+
+    @Test func aReadWhileTheReplacementAssertionIsPendingDoesNotDropTheShownRow() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let model = SettingsModel(suiteName: suite, legacyDefaults: try #require(UserDefaults(suiteName: suite)))
+        let battery = try #require(MenuBarItem(id: "system:0", name: ""))
+        let bluetooth = try #require(MenuBarItem(id: "system:1", name: ""))
+        model.update(discovered: [battery, bluetooth])
+        model.setHidden(true, for: battery)
+        model.setHidden(true, for: bluetooth)
+        let before = model.listedItems.map(\.id)
+        #expect(before == [battery.id, bluetooth.id])
+
+        let agent = FakeMenuBarAgent([FakeMenuBarAgent.complete])
+        agent.confirmsActivations = true
+        let controller = MenuBarController(model: model, client: agent.client(settle: .milliseconds(60)))
+        controller.start()
+        await waitUntil { agent.isHiding && controller.isHidingSettled }  // confirmed, and settled
+        #expect(agent.isHiding && controller.isHidingSettled)
+
+        // Show: the replacement assertion is pending (its completion has not run), and the
+        // old one still hides Bluetooth, so a read now omits it.
+        agent.confirmsActivations = false
+        let activations = agent.count("activate")
+        model.setHidden(false, for: bluetooth)
+        #expect(agent.count("activate") == activations + 1, "one Show takes one replacement")
+        await controller.refresh()
+        #expect(model.hasPendingShown, "a read under a pending replacement settles nothing")
+        #expect(model.listedItems.map(\.id) == before)
+
+        // The replacement takes effect; once settled, a read shows the item.
+        agent.setSnapshots([FakeMenuBarAgent.withBluetooth])
+        agent.confirmsActivations = true
+        agent.completions.last?(nil)
+        await waitUntil { !model.hasPendingShown }
+        #expect(model.discovered.contains { $0.id == bluetooth.id })
+        #expect(model.listedItems.map(\.id) == before)
+        controller.quit()
+    }
+
+    @Test func aReadInFlightPastTheRetryWindowDoesNotUseUpTheFollowUp() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let model = SettingsModel(suiteName: suite, legacyDefaults: try #require(UserDefaults(suiteName: suite)))
+        let battery = try #require(MenuBarItem(id: "system:0", name: ""))
+        let bluetooth = try #require(MenuBarItem(id: "system:1", name: ""))
+        model.update(discovered: [battery, bluetooth])
+        model.setHidden(true, for: battery)
+        model.setHidden(true, for: bluetooth)
+        let before = model.listedItems.map(\.id)
+
+        let agent = FakeMenuBarAgent([FakeMenuBarAgent.complete])
+        agent.confirmsActivations = true
+        let controller = MenuBarController(model: model, client: agent.client(settle: .milliseconds(60)))
+        controller.start()
+        await waitUntil { agent.isHiding && controller.isHidingSettled }
+        #expect(agent.isHiding && controller.isHidingSettled)
+
+        // An ordinary read starts, and stays in flight far longer than four 50 ms tries.
+        let readsBefore = agent.count("read")
+        agent.holdReads()
+        defer { agent.releaseReads() }
+        let slow = Task { await controller.refresh() }
+        await waitUntil { agent.count("read") > readsBefore }
+        #expect(agent.count("read") > readsBefore, "the slow read has taken its snapshot")
+
+        model.setHidden(false, for: bluetooth)
+        agent.setSnapshots([FakeMenuBarAgent.withBluetooth])
+        #expect(model.listedItems.map(\.id) == before)
+
+        // Past the four tries the old follow-up spent as no-ops, the read is still in flight.
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(model.hasPendingShown)
+        agent.releaseReads()
+
+        await waitUntil { !model.hasPendingShown }
+        #expect(!model.hasPendingShown, "the follow-up waited for the reader instead of spending its tries")
+        #expect(model.discovered.contains { $0.id == bluetooth.id })
+        #expect(model.listedItems.map(\.id) == before)
+        await slow.value
+        controller.quit()
+    }
+
+    @Test(arguments: [ItemVisibility.hide, .invisible])
+    func showingAConcealedItemKeepsItsRowAndReadsOnceHidingSettles(from concealed: ItemVisibility) async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let model = try makeModel(suite)
+        let clock = try #require(MenuBarItem(id: "system:1", name: ""))
+        let other = try #require(MenuBarItem(id: "bundle:com.example.other", name: "Other"))
+        model.update(discovered: [other, clock])
+        model.setVisibility(.hide, for: other)
+        model.setVisibility(concealed, for: clock)
+        let before = model.listedItems.map(\.id)
+
+        let agent = FakeMenuBarAgent([FakeMenuBarAgent.complete])
+        let controller = MenuBarController(model: model, client: agent.client())
+        controller.start()
+        await waitUntil { agent.count("read") >= 1 }
+        let reads = agent.count("read")
+
+        model.setVisibility(.show, for: clock)
+        #expect(model.listedItems.map(\.id) == before, "the row stays at once, in place")
+        #expect(model.hasPendingShown)
+
+        await waitUntil { !model.hasPendingShown }
+        #expect(agent.count("read") > reads, "hiding settling led to a read, not the 15 s timer")
+
+        // Concealing it again, either way, settles the pending Show.
+        model.setVisibility(.invisible, for: clock)
+        model.setVisibility(.show, for: clock)
+        model.setVisibility(.hide, for: clock)
+        #expect(!model.hasPendingShown)
+        model.setVisibility(.show, for: clock)
+        model.setVisibility(.invisible, for: clock)
+        #expect(!model.hasPendingShown)
+        #expect(model.listedItems.map(\.id).filter { $0 == clock.id }.count == 1)
+        controller.quit()
+    }
+
+    @Test(arguments: [ItemVisibility.hide, .invisible])
+    func aStaleReadDoesNotDropAnItemShownFromAConcealedState(from concealed: ItemVisibility) throws {
+        let (_, suite) = ScratchDefaults.make(label: "Settings")
+        defer { ScratchDefaults.destroy(suite) }
+        let model = SettingsModel(suiteName: suite, legacyDefaults: try #require(UserDefaults(suiteName: suite)))
+        let battery = try #require(MenuBarItem(id: "system:0", name: ""))
+        let bluetooth = try #require(MenuBarItem(id: "system:1", name: ""))
+        let wifi = try #require(MenuBarItem(id: "system:6", name: ""))
+        model.update(discovered: [battery, bluetooth, wifi])
+        model.setVisibility(concealed, for: bluetooth)
+        model.update(discovered: [battery, wifi])
+        let before = model.listedItems.map(\.id)
+        #expect(before == [battery.id, bluetooth.id, wifi.id])
+
+        let staleMark = model.showMark
+        model.setVisibility(.show, for: bluetooth)
+        #expect(model.visibility(of: bluetooth) == .show)
+        model.update(discovered: [battery, wifi], readMark: staleMark)
+        #expect(model.listedItems.map(\.id) == before, "a read from before the Show keeps the row in place")
+        #expect(model.hasPendingShown)
+
+        // Concealed again before any read confirms it: nothing waits, and the row stays.
+        model.setVisibility(concealed, for: bluetooth)
+        #expect(!model.hasPendingShown)
+        model.update(discovered: [battery, wifi], readMark: staleMark)
+        #expect(model.listedItems.map(\.id) == before)
+
+        // Shown once more, a read that began after the Show settles it.
+        model.setVisibility(.show, for: bluetooth)
+        model.update(discovered: [battery, bluetooth, wifi], readMark: model.showMark)
+        #expect(!model.hasPendingShown)
+        #expect(model.listedItems.map(\.id) == before)
+    }
+
+    @Test func switchingBetweenHideAndInvisibleLeavesHidingAlone() throws {
+        let (_, suite) = ScratchDefaults.make(label: "Settings")
+        defer { ScratchDefaults.destroy(suite) }
+        let model = SettingsModel(suiteName: suite, legacyDefaults: try #require(UserDefaults(suiteName: suite)))
+        let battery = try #require(MenuBarItem(id: "system:0", name: ""))
+        let bluetooth = try #require(MenuBarItem(id: "system:1", name: ""))
+        model.update(discovered: [battery, bluetooth])
+        model.setVisibility(.hide, for: battery)
+        model.setVisibility(.hide, for: bluetooth)
+        var changes = 0
+        model.onHiddenChange = { changes += 1 }
+
+        model.setVisibility(.invisible, for: bluetooth)
+        #expect(changes == 0, "the menu bar hides the same items")
+        #expect(model.hiddenItems.map(\.id) == [battery.id], "the Ice Bar leaves the invisible item out")
+        #expect(!model.hasPendingShown)
+
+        model.setVisibility(.hide, for: bluetooth)
+        #expect(changes == 0)
+        #expect(model.hiddenItems.map(\.id) == [battery.id, bluetooth.id])
+
+        model.setVisibility(.invisible, for: bluetooth)
+        model.setVisibility(.show, for: bluetooth)
+        #expect(changes == 1)
+        #expect(model.hiddenItems.map(\.id) == [battery.id])
+        #expect(model.hasPendingShown)
+    }
+
+    @Test func aReadThatBeganBeforeTheShowDoesNotSettleIt() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "Settings")
+        defer { ScratchDefaults.destroy(suite) }
+        let model = SettingsModel(suiteName: suite, legacyDefaults: try #require(UserDefaults(suiteName: suite)))
+        let item = try #require(MenuBarItem(id: "system:1", name: ""))
+        model.update(discovered: [item])
+        model.setHidden(true, for: item)
+        model.update(discovered: [])
+
+        let staleMark = model.showMark
+        model.setHidden(false, for: item)
+        model.update(discovered: [], readMark: staleMark)
+        #expect(model.listedItems.map(\.id) == [item.id])
+
+        model.update(discovered: [], readMark: model.showMark)
+        #expect(model.listedItems.isEmpty)
     }
 
     @Test func aFailedReadReleasesTheAssertionKeepsDiscoveryAndRetries() async throws {
@@ -792,12 +1080,13 @@ struct MenuBarControllerStopAndBackoffTests {
         let (_, suite) = ScratchDefaults.make(label: "MenuBar")
         defer { ScratchDefaults.destroy(suite) }
         let agent = FakeMenuBarAgent([FakeMenuBarAgent.complete])
-        agent.setReadDelay(0.2)
         let controller = MenuBarController(model: try makeModel(suite), client: agent.client())
 
+        agent.holdReads()
         let inFlight = Task { await controller.refresh() }
         await waitUntil { agent.count("read") == 1 }
         controller.quit()
+        agent.releaseReads()
         await inFlight.value
 
         #expect(agent.count("activate") == 0, "the read that finished after quit doesn't hide")
@@ -925,16 +1214,17 @@ struct MenuBarControllerStopAndBackoffTests {
         #expect(agent.count("activate") == 0)
 
         // A read starts with no assertion; an item is hidden while it is in flight; it fails.
-        agent.setReadDelay(0.15)
+        let item = try #require(MenuBarItem(id: "system:1", name: ""))
+        agent.holdReads()
         agent.setSnapshots([FakeMenuBarAgent.incomplete, FakeMenuBarAgent.complete])
         let reads = agent.count("read")
         let inFlight = Task { await controller.refresh() }
         await waitUntil { agent.count("read") > reads }
-        model.setHidden(true, for: try #require(MenuBarItem(id: "system:1", name: "")))
+        model.setHidden(true, for: item)
         controller.synchronize()
         #expect(agent.count("activate") == 1)
+        agent.releaseReads()
         await inFlight.value
-        agent.setReadDelay(0)
         #expect(agent.count("invalidate") >= 1, "every failure still releases")
         await waitUntil { agent.count("activate") == 2 }
         agent.completions.last?(nil)
@@ -979,6 +1269,316 @@ struct MenuBarAgentRequiredAttributeTests {
     @Test func aWindowWithoutItsItemListIsIncomplete() {
         #expect(!isComplete(["AXChildren": [["AXRole": "AXWindow"], good]]))
         #expect(!isComplete(["AXChildren": [["AXRole": "AXWindow", "AXChildren": "x"], good]]))
+    }
+}
+
+/// An app that starts while Ice already hides: macOS drops a name-keyed icon as soon as it is
+/// made, so no read under the assertion can show it. Ice checks such a process with a new
+/// baseline and learns it the usual way (#195). A check shows every hidden item for a moment,
+/// so one check covers every newcomer waiting, and cooldowns keep it rare.
+struct MacOSHiddenAppsNewcomerTests {
+    private let unverified = "com.example.unverified"
+    private let stats = "eu.exelban.Stats"
+    private let statsProcess = MacOSHiddenApps.Process(pid: 700)
+    private let newcomer = MacOSHiddenApps.Process(pid: 501, launched: Date(timeIntervalSince1970: 900))
+    private var allowed: MacOSHiddenApps.Hiding { .confirmed(allowed: [unverified, stats]) }
+    /// Monotonic time the tests drive by hand: a wall-clock change can't move it.
+    private let start = ContinuousClock.now
+
+    private func observation(
+        onScreen: [String: Int32],
+        hiding: MacOSHiddenApps.Hiding,
+        running: [String: MacOSHiddenApps.Process],
+        at: ContinuousClock.Instant? = nil
+    ) -> MacOSHiddenApps.Observation {
+        MacOSHiddenApps.Observation(
+            onScreen: onScreen, isComplete: true, hiding: hiding,
+            runningBefore: running, runningAfter: running, hidden: ["system:1"],
+            settled: Set(running.values), at: at ?? start
+        )
+    }
+
+    @Test func aProcessThatStartedWhileHidingAsksForANewBaseline() {
+        var apps = MacOSHiddenApps()
+        _ = apps.record(observation(onScreen: [stats: 700], hiding: .nothing, running: [stats: statsProcess]))
+        #expect(apps.hasBaseline)
+
+        // It starts under the assertion; its icon is dropped at once, so the read can't show it.
+        let running = [stats: statsProcess, unverified: newcomer]
+        _ = apps.record(observation(onScreen: [stats: 700], hiding: allowed, running: running))
+        let asked = apps.checkNewcomers([statsProcess: stats, newcomer: unverified], now: start)
+        #expect(asked)
+        #expect(!apps.hasBaseline, "hiding stops until a read without an assertion")
+
+        // The baseline shows its icon; under the assertion again it goes, so it is suspected.
+        _ = apps.record(observation(onScreen: [stats: 700, unverified: 501], hiding: .nothing, running: running))
+        let askedAgain = apps.checkNewcomers([statsProcess: stats, newcomer: unverified], now: start + .seconds(60))
+        #expect(!askedAgain, "a checked process doesn't ask again soon")
+        _ = apps.record(observation(onScreen: [stats: 700], hiding: allowed, running: running))
+        #expect(apps.suspects == [unverified: newcomer])
+        let after = apps.record(observation(onScreen: [stats: 700, unverified: 501], hiding: .nothing, running: running))
+        #expect(after.learn == [unverified: newcomer])
+    }
+
+    @Test func processesSeenSettledAtTheBaselineAndClearedOnesAskNothingSoon() {
+        var apps = MacOSHiddenApps()
+        let beforeBaseline = apps.checkNewcomers([newcomer: unverified], now: start)
+        #expect(!beforeBaseline, "no baseline yet: the next one checks it anyway")
+        _ = apps.record(observation(
+            onScreen: [stats: 700], hiding: .nothing, running: [stats: statsProcess, unverified: newcomer]
+        ))
+        let seenAtBaseline = apps.checkNewcomers([statsProcess: stats, newcomer: unverified], now: start)
+        #expect(!seenAtBaseline)
+
+        let later = MacOSHiddenApps.Process(pid: 502, launched: Date(timeIntervalSince1970: 950))
+        apps.clear(later)
+        let forgotten = apps.checkNewcomers([later: "com.example.later"], now: start + .seconds(7200))
+        #expect(!forgotten, "Forget rules a process out of checks too")
+        #expect(apps.hasBaseline)
+    }
+
+    /// A process with no icon when it was checked can put one up later (after a sign-in, or
+    /// when the user turns it on): it is checked again after the recheck delay, and learned.
+    @Test func theSameProcessGettingAnIconAfterItsFirstCheckIsFound() {
+        var apps = MacOSHiddenApps()
+        _ = apps.record(observation(onScreen: [stats: 700], hiding: .nothing, running: [stats: statsProcess]))
+        let running = [stats: statsProcess, unverified: newcomer]
+        let first = apps.checkNewcomers([newcomer: unverified], now: start)
+        #expect(first)
+        // No icon yet.
+        _ = apps.record(observation(onScreen: [stats: 700], hiding: .nothing, running: running, at: start))
+
+        // It makes its icon now, under the assertion, which drops it.
+        let recheck = start + MacOSHiddenApps.recheckDelay
+        let tooSoon = apps.checkNewcomers([newcomer: unverified], now: recheck - .nanoseconds(1))
+        #expect(!tooSoon)
+        let again = apps.checkNewcomers([newcomer: unverified], now: recheck)
+        #expect(again, "the negative check expired")
+        _ = apps.record(observation(onScreen: [stats: 700, unverified: 501], hiding: .nothing, running: running, at: recheck))
+        _ = apps.record(observation(onScreen: [stats: 700], hiding: allowed, running: running, at: recheck))
+        #expect(apps.suspects == [unverified: newcomer])
+        let after = apps.record(observation(onScreen: [stats: 700, unverified: 501], hiding: .nothing, running: running, at: recheck))
+        #expect(after.learn == [unverified: newcomer])
+        #expect(MacOSHiddenApps.recheckDelay == .seconds(30 * 60))
+    }
+
+    /// A helper that never makes an icon stops costing checks after a few.
+    @Test func aProcessThatNeverMakesAnIconIsCheckedAtMostACappedNumberOfTimes() {
+        var apps = MacOSHiddenApps()
+        _ = apps.record(observation(onScreen: [stats: 700], hiding: .nothing, running: [stats: statsProcess]))
+        let running = [stats: statsProcess, unverified: newcomer]
+        var checks = 0
+        for minute in 0..<(24 * 60) {
+            let now = start + .seconds(60 * minute)
+            if apps.checkNewcomers([newcomer: unverified], now: now) {
+                checks += 1
+                _ = apps.record(observation(onScreen: [stats: 700], hiding: .nothing, running: running, at: now))
+            }
+        }
+        #expect(checks == MacOSHiddenApps.maxChecksPerProcess)
+        #expect(MacOSHiddenApps.maxChecksPerProcess == 3)
+    }
+
+    /// The global cooldown, to the nanosecond, on the monotonic clock.
+    @Test func theGlobalCooldownBoundary() {
+        var apps = MacOSHiddenApps()
+        _ = apps.record(observation(onScreen: [stats: 700], hiding: .nothing, running: [stats: statsProcess]))
+        let firstAsked = apps.checkNewcomers([newcomer: unverified], now: start)
+        #expect(firstAsked)
+        _ = apps.record(observation(onScreen: [stats: 700], hiding: .nothing, running: [stats: statsProcess, unverified: newcomer]))
+        let other = MacOSHiddenApps.Process(pid: 600)
+        let cooldown = start + MacOSHiddenApps.newcomerCooldown
+        let justBefore = apps.checkNewcomers([other: "com.example.other"], now: cooldown - .nanoseconds(1))
+        #expect(!justBefore)
+        let atCooldown = apps.checkNewcomers([other: "com.example.other"], now: cooldown)
+        #expect(atCooldown)
+        #expect(MacOSHiddenApps.newcomerCooldown == .seconds(5 * 60))
+    }
+
+    /// Helpers that show no item, launched one after another: one check covers those waiting,
+    /// and the next waits out the global cooldown.
+    @Test func manyHelpersWithoutAnItemCauseAtMostOneCheckPerCooldown() {
+        var apps = MacOSHiddenApps()
+        _ = apps.record(observation(onScreen: [stats: 700], hiding: .nothing, running: [stats: statsProcess]))
+        var checks = 0
+        // 40 helpers, one every 15 s (the poll), for 10 minutes. A check's baseline read sees the
+        // helpers that were waiting, so they don't ask again within the recheck delay.
+        var running = [stats: statsProcess]
+        for index in 0..<40 {
+            let now = start + .seconds(15 * index)
+            let helper = MacOSHiddenApps.Process(pid: 1000 + Int32(index))
+            running["com.example.helper\(index)"] = helper
+            let waiting = Dictionary(uniqueKeysWithValues: running.map { ($0.value, $0.key) })
+            if apps.checkNewcomers(waiting, now: now) {
+                checks += 1
+                _ = apps.record(observation(onScreen: [stats: 700], hiding: .nothing, running: running, at: now))
+            }
+        }
+        #expect(checks == 2, "one at the start and one after the 5-minute cooldown, not 40")
+    }
+
+    /// An agent that relaunches every hour is a new process each time, but its bundle was
+    /// checked: no new check until the bundle's cooldown runs out, to the nanosecond.
+    @Test func aRelaunchedBundleIsNotRecheckedInsideItsCooldown() {
+        var apps = MacOSHiddenApps()
+        _ = apps.record(observation(onScreen: [stats: 700], hiding: .nothing, running: [stats: statsProcess]))
+        let first = MacOSHiddenApps.Process(pid: 900, launched: Date(timeIntervalSince1970: 100))
+        let asked = apps.checkNewcomers([first: unverified], now: start)
+        #expect(asked)
+        _ = apps.record(observation(onScreen: [stats: 700], hiding: .nothing, running: [stats: statsProcess, unverified: first]))
+
+        for hour in 1..<24 {
+            let relaunched = MacOSHiddenApps.Process(pid: 900 + Int32(hour), launched: Date(timeIntervalSince1970: 100 + 3600 * Double(hour)))
+            let askedOnRelaunch = apps.checkNewcomers([relaunched: unverified], now: start + .seconds(3600 * hour))
+            #expect(!askedOnRelaunch, "hour \(hour)")
+        }
+        let nextDay = MacOSHiddenApps.Process(pid: 950)
+        let cooldown = start + MacOSHiddenApps.bundleCooldown
+        let justBefore = apps.checkNewcomers([nextDay: unverified], now: cooldown - .nanoseconds(1))
+        #expect(!justBefore)
+        let askedNextDay = apps.checkNewcomers([nextDay: unverified], now: cooldown)
+        #expect(askedNextDay, "the bundle's cooldown has run out")
+        #expect(MacOSHiddenApps.bundleCooldown == .seconds(24 * 60 * 60))
+    }
+
+    /// A checked helper relaunches, and a baseline taken for something else (another app, a
+    /// wake) sees the new process: it had no check of its own, so it gets no 30-minute recheck,
+    /// which is only for a process that was itself checked.
+    @Test func aRelaunchSeenByAnUnrelatedBaselineStillWaitsForItsBundle() {
+        var apps = MacOSHiddenApps()
+        _ = apps.record(observation(onScreen: [stats: 700], hiding: .nothing, running: [stats: statsProcess]))
+        let first = MacOSHiddenApps.Process(pid: 900, launched: Date(timeIntervalSince1970: 100))
+        let asked = apps.checkNewcomers([first: unverified], now: start)
+        #expect(asked)
+        _ = apps.record(observation(onScreen: [stats: 700], hiding: .nothing, running: [stats: statsProcess, unverified: first]))
+
+        let relaunched = MacOSHiddenApps.Process(pid: 901, launched: Date(timeIntervalSince1970: 700))
+        let unrelated = start + .seconds(10 * 60)
+        _ = apps.record(observation(
+            onScreen: [stats: 700], hiding: .nothing, running: [stats: statsProcess, unverified: relaunched], at: unrelated
+        ))
+
+        let afterRecheckDelay = apps.checkNewcomers([relaunched: unverified], now: unrelated + MacOSHiddenApps.recheckDelay)
+        #expect(!afterRecheckDelay, "an incidental baseline gives no 30-minute recheck")
+        let atCooldown = apps.checkNewcomers([relaunched: unverified], now: start + MacOSHiddenApps.bundleCooldown)
+        #expect(!atCooldown, "the baseline saw it settled: its icon had its chance, so it is no newcomer")
+    }
+
+    /// A helper already running at Ice's launch baseline, with no icon, had its chance then:
+    /// it is no newcomer, so it never brings a check (no flashes after every launch).
+    @Test func aHelperSeenByTheLaunchBaselineNeverAsks() {
+        var apps = MacOSHiddenApps()
+        let helper = MacOSHiddenApps.Process(pid: 800)
+        _ = apps.record(observation(
+            onScreen: [stats: 700], hiding: .nothing, running: [stats: statsProcess, "com.example.helper": helper]
+        ))
+        for now in [
+            start + MacOSHiddenApps.recheckDelay,
+            start + .seconds(90 * 60),
+            start + MacOSHiddenApps.bundleCooldown,
+        ] {
+            let asked = apps.checkNewcomers([helper: "com.example.helper"], now: now)
+            #expect(!asked)
+        }
+    }
+}
+
+/// The newcomer check in the controller: it releases the assertion for a read, but never while
+/// an item is revealed or the Ice Bar is open, where it would show the other hidden items too.
+@MainActor
+struct MenuBarControllerNewcomerTests {
+    private let helper = MenuBarAgentClient.BackgroundApp(
+        bundle: "com.example.helper",
+        process: MacOSHiddenApps.Process(pid: 99_001, launched: Date(timeIntervalSinceNow: -60))
+    )
+
+    private func waitUntil(_ condition: () -> Bool) async {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !condition(), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    /// Two hidden items, so revealing one still hides the other; hiding confirmed and settled.
+    private func hiding(
+        _ suite: String,
+        prepare: (SettingsModel) -> Void = { _ in }
+    ) async throws -> (MenuBarController, FakeMenuBarAgent) {
+        let model = SettingsModel(suiteName: suite, legacyDefaults: try #require(UserDefaults(suiteName: suite)))
+        prepare(model)
+        model.setHidden(true, for: try #require(MenuBarItem(id: "system:1", name: "")))
+        model.setHidden(true, for: try #require(MenuBarItem(id: "system:0", name: "")))
+        let agent = FakeMenuBarAgent([FakeMenuBarAgent.complete])
+        agent.confirmsActivations = true
+        let controller = MenuBarController(model: model, client: agent.client(appsWithoutDockIcon: [helper]))
+        await controller.refresh()
+        await waitUntil { agent.isHiding && controller.isHidingSettled }
+        #expect(agent.isHiding && controller.isHidingSettled)
+        return (controller, agent)
+    }
+
+    @Test func aNewcomerReleasesTheAssertionForARead() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let (controller, agent) = try await hiding(suite)
+
+        await controller.refresh()
+
+        #expect(agent.isShowingEverything, "the check reads without the assertion")
+        controller.quit()
+    }
+
+    /// An app added in Settings is set to Hide or Invisible, and so is every helper it resolved:
+    /// none of them is a newcomer, so none brings a check that shows the hidden items.
+    @Test(arguments: [ItemVisibility.hide, .invisible])
+    func anAddedAppsHelperNeverBringsACheck(_ visibility: ItemVisibility) async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let (controller, agent) = try await hiding(suite) { model in
+            model.add(
+                ResolvedApp(bundle: "com.example.app", name: "Example", path: "/nowhere/Example.app", helpers: [helper.bundle]),
+                as: visibility
+            )
+        }
+
+        await controller.refresh()
+
+        #expect(agent.isHiding, "no check: the helper is set to \(visibility) with its app")
+        controller.quit()
+    }
+
+    @Test func noCheckWhileAnItemIsRevealedThenItRunsAfter() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let (controller, agent) = try await hiding(suite)
+        // As reveal() does, without pressing a real item: allow it, and let that settle.
+        controller.setRevealingForTesting("system:1")
+        await waitUntil { agent.isHiding && controller.isHidingSettled }
+
+        await controller.refresh()
+        #expect(agent.isHiding, "the other hidden item stays hidden while one is revealed")
+
+        controller.setRevealingForTesting(nil)
+        await waitUntil { agent.isHiding && controller.isHidingSettled }
+        await controller.refresh()
+        #expect(agent.isShowingEverything, "the check waited, it wasn't dropped")
+        controller.quit()
+    }
+
+    @Test func noCheckWhileTheIceBarIsOpen() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let (controller, agent) = try await hiding(suite)
+        var isOpen = true
+        controller.isIceBarOpen = { isOpen }
+
+        await controller.refresh()
+        #expect(agent.isHiding)
+
+        isOpen = false
+        await controller.refresh()
+        #expect(agent.isShowingEverything)
+        controller.quit()
     }
 }
 
@@ -1043,5 +1643,566 @@ struct IceNeverLearnsItselfTests {
         // The next record drops the saved self entry, and never stores a new one.
         settings.recordAppsMacOSHides(learned: ["com.dragonapp.ice": "3.1.2 1 aa"])
         #expect(settings.appsMacOSHides == ["com.example.unverified": "1.0"])
+    }
+}
+
+/// Stands in for the cameras: one device, idle, whose reads and listener registrations can
+/// fail. Keeps every listener ever added, so a test can fire one that was already removed, as
+/// a callback queued before removal would.
+private final class FakeCamera: @unchecked Sendable {
+    var isRunning = false
+    var listFails = false
+    var stateFails = false
+    /// Registering the device-list listener fails while set.
+    var devicesListenerFails = false
+    /// Registering these devices' running-state listeners fails.
+    var deviceListenerFails: Set<CMIOObjectID> = []
+    var devices: [CMIOObjectID] = [7]
+
+    struct Listener {
+        let object: CMIOObjectID
+        let block: CMIOObjectPropertyListenerBlock
+    }
+
+    /// Listeners registered and not removed, in order.
+    private(set) var active: [Listener] = []
+    /// Every listener ever registered.
+    private(set) var everAdded: [Listener] = []
+
+    var hardware: CameraHardware {
+        CameraHardware(
+            devices: { [self] in listFails ? nil : devices },
+            isRunning: { [self] _ in stateFails ? nil : isRunning },
+            addListener: { [self] object, _, block in
+                let fails = object == CameraHardware.systemObject ? devicesListenerFails : deviceListenerFails.contains(object)
+                guard !fails else {
+                    return false
+                }
+                active.append(Listener(object: object, block: block))
+                everAdded.append(Listener(object: object, block: block))
+                return true
+            },
+            removeListener: { [self] object, _, _ in
+                if let index = active.firstIndex(where: { $0.object == object }) {
+                    active.remove(at: index)
+                }
+            }
+        )
+    }
+
+    func isWatching(_ object: CMIOObjectID) -> Bool {
+        active.contains { $0.object == object }
+    }
+
+    /// Calls the active listeners on `object`, as CoreMediaIO does on a change.
+    func fire(_ object: CMIOObjectID) {
+        call(active.filter { $0.object == object })
+    }
+
+    /// Calls every listener ever added on `object`, removed ones too.
+    func fireEvenRemoved(_ object: CMIOObjectID) {
+        call(everAdded.filter { $0.object == object })
+    }
+
+    private func call(_ listeners: [Listener]) {
+        var address = CMIOObjectPropertyAddress()
+        for listener in listeners {
+            listener.block(1, &address)
+        }
+    }
+}
+
+/// The camera indicator is a privacy signal and assessment mode removes it, so hiding pauses
+/// while a camera is in use, with no setting to turn that off. The camera pause and the pause
+/// for apps macOS hides are separate reasons: hiding resumes only once both have cleared.
+struct CameraPauseDecisionTests {
+    private let running: Set<String> = ["com.getdropbox.dropbox", "com.example.unverified"]
+    private let hidden: Set<String> = ["bundle:com.getdropbox.dropbox"]
+
+    private func decide(apps: Bool, camera: Bool, revealing: String? = nil) -> HidingPolicy.Decision {
+        HidingPolicy.decision(
+            hidden: hidden,
+            runningBundles: running,
+            revealing: revealing,
+            pausingFor: apps ? ["com.example.unverified"] : [],
+            cameraInUse: camera
+        )
+    }
+
+    @Test func overlappingPausesWhereTheCameraEndsFirst() {
+        let both = decide(apps: true, camera: true)
+        #expect(both.configuration == nil)
+        #expect(both.pausedForCamera)
+        #expect(both.pausedForApps == ["com.example.unverified"])
+
+        let appsOnly = decide(apps: true, camera: false)
+        #expect(appsOnly.configuration == nil, "the app still pauses hiding")
+        #expect(!appsOnly.pausedForCamera)
+        #expect(appsOnly.pausedForApps == ["com.example.unverified"])
+
+        let neither = decide(apps: false, camera: false)
+        #expect(neither.configuration != nil)
+        #expect(!neither.pausedForCamera && neither.pausedForApps.isEmpty)
+    }
+
+    @Test func overlappingPausesWhereTheAppsEndFirst() {
+        #expect(decide(apps: true, camera: true).configuration == nil)
+
+        let cameraOnly = decide(apps: false, camera: true)
+        #expect(cameraOnly.configuration == nil, "the camera still pauses hiding")
+        #expect(cameraOnly.pausedForCamera)
+        #expect(cameraOnly.pausedForApps.isEmpty)
+
+        #expect(decide(apps: false, camera: false).configuration != nil)
+    }
+
+    @Test func revealingTheOnlyHiddenItemShowsNoCameraNote() {
+        let decision = decide(apps: false, camera: true, revealing: "bundle:com.getdropbox.dropbox")
+        #expect(decision == .none, "nothing would hide anyway, so the camera is not why items show")
+    }
+
+    @Test func revealingOneOfTwoHiddenItemsKeepsTheCameraNote() {
+        let decision = HidingPolicy.decision(
+            hidden: ["bundle:com.getdropbox.dropbox", "system:1"],
+            runningBundles: running,
+            revealing: "bundle:com.getdropbox.dropbox",
+            cameraInUse: true
+        )
+        #expect(decision.configuration == nil)
+        #expect(decision.pausedForCamera)
+    }
+
+    @Test func nothingHiddenShowsNoCameraNote() {
+        #expect(HidingPolicy.decision(hidden: [], runningBundles: running, cameraInUse: true) == .none)
+    }
+
+    @Test func aFailedOrUnknownReadCountsAsInUse() {
+        #expect(CameraMonitor.isInUse(devices: nil, isRunning: { _ in false }), "the device list failed")
+        #expect(CameraMonitor.isInUse(devices: [1, 2], isRunning: { $0 == 2 ? nil : false }), "one device's state failed")
+        #expect(!CameraMonitor.isInUse(devices: [1, 2], isRunning: { _ in false }))
+        #expect(!CameraMonitor.isInUse(devices: [], isRunning: { _ in nil }), "no cameras at all")
+        #expect(CameraMonitor.isInUse(devices: [1], isRunning: { _ in true }))
+    }
+
+    @Test func thereIsNoSettingForTheCameraPause() throws {
+        let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(IceSettings())) as? [String: Any]
+        let keys = try #require(json).keys
+        #expect(!keys.contains { $0.localizedCaseInsensitiveContains("camera") })
+    }
+}
+
+@MainActor
+struct CameraMonitorTests {
+    @Test func theCameraCountsAsInUseUntilTheFirstRead() {
+        #expect(CameraMonitor(hardware: FakeCamera().hardware).isCameraInUse)
+    }
+
+    @Test func aFailedReadAfterAnIdleOneCountsAsInUse() {
+        let camera = FakeCamera()
+        let monitor = CameraMonitor(hardware: camera.hardware)
+        var changes = 0
+        monitor.onChange = { changes += 1 }
+        monitor.update()
+        #expect(!monitor.isCameraInUse)
+
+        camera.listFails = true
+        monitor.update()
+        #expect(monitor.isCameraInUse)
+
+        camera.listFails = false
+        monitor.update()
+        camera.stateFails = true
+        monitor.update()
+        #expect(monitor.isCameraInUse)
+        #expect(changes == 4)
+    }
+
+    @Test func aFailedDeviceListListenerKeepsTheStateUnknownUntilARetrySucceeds() {
+        let camera = FakeCamera()
+        camera.devicesListenerFails = true
+        let monitor = CameraMonitor(hardware: camera.hardware)
+        monitor.start()
+        #expect(monitor.isCameraInUse, "a camera plugged in now would go unseen")
+        #expect(!camera.isWatching(CameraHardware.systemObject))
+
+        monitor.update()
+        #expect(monitor.isCameraInUse, "still failing: still unknown")
+
+        camera.devicesListenerFails = false
+        monitor.update()
+        #expect(camera.isWatching(CameraHardware.systemObject), "the refresh registered it again")
+        #expect(!monitor.isCameraInUse)
+    }
+
+    @Test func aFailedDeviceListenerKeepsTheStateUnknownUntilARetrySucceeds() {
+        let camera = FakeCamera()
+        camera.deviceListenerFails = [7]
+        let monitor = CameraMonitor(hardware: camera.hardware)
+        monitor.start()
+        #expect(monitor.isCameraInUse, "a short session on that camera would go unseen")
+
+        camera.deviceListenerFails = []
+        monitor.update()
+        #expect(camera.isWatching(7))
+        #expect(!monitor.isCameraInUse)
+    }
+
+    @Test func aCallbackRereadsTheCamera() {
+        let camera = FakeCamera()
+        let monitor = CameraMonitor(hardware: camera.hardware)
+        var changes = 0
+        monitor.onChange = { changes += 1 }
+        monitor.start()
+        #expect(!monitor.isCameraInUse)
+
+        camera.isRunning = true
+        camera.fire(7)
+        #expect(monitor.isCameraInUse, "the running-state listener saw the camera turn on")
+
+        camera.isRunning = false
+        camera.fire(7)
+        #expect(!monitor.isCameraInUse)
+        #expect(changes == 3)
+    }
+
+    @Test func aCameraPluggedInIsWatched() {
+        let camera = FakeCamera()
+        let monitor = CameraMonitor(hardware: camera.hardware)
+        monitor.start()
+
+        camera.devices = [7, 8]
+        camera.fire(CameraHardware.systemObject)
+        #expect(camera.isWatching(8), "the device-list listener added the new camera's")
+
+        camera.devices = [7]
+        camera.fire(CameraHardware.systemObject)
+        #expect(!camera.isWatching(8), "and removed it when the camera went away")
+    }
+
+    @Test func stopRemovesEveryListenerAndIgnoresQueuedCallbacks() {
+        let camera = FakeCamera()
+        let monitor = CameraMonitor(hardware: camera.hardware)
+        var changes = 0
+        monitor.onChange = { changes += 1 }
+        monitor.start()
+        #expect(!monitor.isCameraInUse)
+        let changesBeforeStop = changes
+
+        monitor.stop()
+        #expect(camera.active.isEmpty)
+        #expect(monitor.isCameraInUse, "stopped is unknown")
+
+        camera.fireEvenRemoved(7)
+        camera.fireEvenRemoved(CameraHardware.systemObject)
+        monitor.update()
+        #expect(monitor.isCameraInUse, "a callback queued before stop reads nothing")
+        #expect(camera.active.isEmpty, "and registers nothing")
+        #expect(changes == changesBeforeStop)
+
+        monitor.start()
+        #expect(!monitor.isCameraInUse, "start reads again")
+        #expect(camera.isWatching(7) && camera.isWatching(CameraHardware.systemObject))
+    }
+}
+
+/// The controller with a camera in use, with MenuBarAgent and the cameras faked.
+@MainActor
+struct MenuBarControllerCameraTests {
+    private func makeModel(_ suite: String) throws -> SettingsModel {
+        let model = SettingsModel(suiteName: suite, legacyDefaults: try #require(UserDefaults(suiteName: suite)))
+        model.setHidden(true, for: try #require(MenuBarItem(id: "system:1", name: "")))
+        return model
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !condition(), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    @Test func aCameraInUsePausesHidingAndSaysWhyUntilItTurnsOff() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let agent = FakeMenuBarAgent([FakeMenuBarAgent.complete])
+        agent.confirmsActivations = true
+        agent.camera.isRunning = true
+        let controller = MenuBarController(model: try makeModel(suite), client: agent.client())
+
+        await controller.refresh()
+        #expect(agent.count("activate") == 0, "nothing hides while the camera is on")
+        #expect(controller.isPausedForCamera)
+
+        agent.camera.isRunning = false
+        await controller.refresh()
+        await waitUntil { agent.isHiding }
+        #expect(agent.isHiding, "hiding resumes once the camera is off")
+        #expect(!controller.isPausedForCamera)
+
+        agent.camera.isRunning = true
+        await controller.refresh()
+        #expect(agent.isShowingEverything, "the assertion is released when the camera turns on")
+        #expect(controller.isPausedForCamera)
+        controller.quit()
+        controller.synchronize()
+        #expect(!controller.isPausedForCamera, "after quit no pause is why items show")
+    }
+
+    @Test func aFailedCameraReadReleasesTheAssertion() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let agent = FakeMenuBarAgent([FakeMenuBarAgent.complete])
+        agent.confirmsActivations = true
+        let controller = MenuBarController(model: try makeModel(suite), client: agent.client())
+        await controller.refresh()
+        await waitUntil { agent.isHiding }
+        #expect(agent.isHiding)
+
+        agent.camera.stateFails = true
+        await controller.refresh()
+        #expect(agent.isShowingEverything, "an unknown camera state fails open")
+        #expect(controller.isPausedForCamera)
+        controller.quit()
+    }
+
+    @Test func aFailedListenerRegistrationReleasesTheAssertion() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let agent = FakeMenuBarAgent([FakeMenuBarAgent.complete])
+        agent.confirmsActivations = true
+        agent.camera.deviceListenerFails = [8]
+        let controller = MenuBarController(model: try makeModel(suite), client: agent.client())
+        await controller.refresh()
+        await waitUntil { agent.isHiding }
+        #expect(agent.isHiding)
+
+        // A camera is plugged in whose listener can't be registered.
+        agent.camera.devices = [7, 8]
+        await controller.refresh()
+        #expect(agent.isShowingEverything, "an unwatched camera fails open")
+        #expect(controller.isPausedForCamera)
+        controller.quit()
+    }
+
+    @Test func sleepAndQuitStopTheCameraListenersAndWakeStartsThemAgain() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let agent = FakeMenuBarAgent([FakeMenuBarAgent.complete])
+        agent.confirmsActivations = true
+        let controller = MenuBarController(model: try makeModel(suite), client: agent.client())
+        await controller.refresh()
+        await waitUntil { agent.isHiding }
+        #expect(agent.camera.isWatching(7))
+
+        controller.sleep()
+        #expect(agent.camera.active.isEmpty, "nothing reads the cameras while asleep")
+        let activations = agent.count("activate")
+        agent.camera.fireEvenRemoved(7)
+        #expect(agent.count("activate") == activations, "a queued callback does nothing")
+        #expect(agent.isShowingEverything)
+
+        controller.wake()
+        #expect(agent.camera.isWatching(7) && agent.camera.isWatching(CameraHardware.systemObject))
+        await waitUntil { agent.isHiding }
+        #expect(agent.isHiding, "hiding resumes after a new baseline with the camera idle")
+
+        controller.quit()
+        #expect(agent.camera.active.isEmpty, "nothing reads the cameras after quit")
+        agent.camera.fireEvenRemoved(7)
+        #expect(agent.isShowingEverything)
+    }
+}
+
+/// An Ice Bar click always presses the item. The hold that keeps it shown lasts as long as what
+/// the press opened stays on screen, so it ends at sleep, quit, a pause and Show All, and its
+/// polling stops (#217). These go through the real press and wait, with only MenuBarAgent's
+/// press and the window list stood in for.
+@MainActor
+struct MenuBarControllerRevealHoldTests {
+    /// Stands in for MenuBarAgent's press and the window list, and counts both.
+    @MainActor
+    private final class Fake {
+        /// The pid that owns the pressed item.
+        let owner: pid_t = 4242
+        var presses = 0
+        /// Reads of the windows on screen: one per poll of the wait.
+        var polls = 0
+        /// Whether a popover the press opened is on screen.
+        var isOpen = true
+
+        func attach(to controller: MenuBarController) {
+            controller.revealPress = { [unowned self] _ in
+                presses += 1
+                return owner
+            }
+            controller.revealWindows = { [unowned self] onScreenOnly in
+                guard onScreenOnly else {
+                    return []
+                }
+                polls += 1
+                return isOpen ? [RevealHold.Window(number: 77, owner: owner, layer: 3)] : []
+            }
+        }
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !condition(), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    /// A controller hiding Bluetooth, with the camera in use if `cameraInUse`.
+    private func controller(
+        _ suite: String,
+        cameraInUse: Bool = false
+    ) async throws -> (MenuBarController, FakeMenuBarAgent, SettingsModel, Fake, MenuBarItem) {
+        let bluetooth = try #require(MenuBarItem(id: "system:1", name: ""))
+        let model = SettingsModel(suiteName: suite, legacyDefaults: try #require(UserDefaults(suiteName: suite)))
+        model.setHidden(true, for: bluetooth)
+        let agent = FakeMenuBarAgent([FakeMenuBarAgent.complete])
+        agent.confirmsActivations = true
+        agent.camera.isRunning = cameraInUse
+        let controller = MenuBarController(model: model, client: agent.client())
+        let fake = Fake()
+        fake.attach(to: controller)
+        await controller.refresh()
+        if !cameraInUse {
+            await waitUntil { agent.isHiding }
+            #expect(agent.isHiding)
+        }
+        return (controller, agent, model, fake, bluetooth)
+    }
+
+    /// A controller hiding Bluetooth, with a hold on it from the Ice Bar: pressed once, and its
+    /// wait polling while the popover it opened is on screen.
+    private func holding(
+        _ suite: String
+    ) async throws -> (MenuBarController, FakeMenuBarAgent, SettingsModel, Fake, MenuBarItem) {
+        let (controller, agent, model, fake, bluetooth) = try await controller(suite)
+        controller.reveal(bluetooth)
+        await waitUntil { fake.polls >= 2 }
+        #expect(fake.presses == 1)
+        #expect(fake.polls >= 2)
+        #expect(controller.revealingForTesting == bluetooth.id)
+        // Hiding goes on during the hold, with the held item the only hidden one.
+        controller.synchronize()
+        #expect(controller.revealingForTesting == bluetooth.id)
+        return (controller, agent, model, fake, bluetooth)
+    }
+
+    /// Whether the wait has stopped polling: no poll for well over one poll interval.
+    private func pollingStopped(_ fake: Fake) async -> Bool {
+        let polls = fake.polls
+        try? await Task.sleep(for: .milliseconds(450))
+        return fake.polls == polls
+    }
+
+    @Test func theHoldLastsWhileThePopoverIsOpenAndEndsAfterItCloses() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let (controller, _, _, fake, _) = try await holding(suite)
+        fake.isOpen = false
+        await waitUntil { controller.revealingForTesting == nil }
+        #expect(controller.revealingForTesting == nil, "hides a moment after the popover closes")
+        #expect(await pollingStopped(fake))
+        #expect(fake.presses == 1)
+        controller.quit()
+    }
+
+    @Test func sleepEndsTheHold() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let (controller, agent, _, fake, _) = try await holding(suite)
+        controller.sleep()
+        #expect(controller.revealingForTesting == nil)
+        #expect(await pollingStopped(fake), "the wait stops polling")
+        #expect(agent.isShowingEverything)
+        controller.quit()
+    }
+
+    @Test func quitEndsTheHold() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let (controller, agent, _, fake, bluetooth) = try await holding(suite)
+        controller.quit()
+        #expect(controller.revealingForTesting == nil)
+        #expect(await pollingStopped(fake))
+        #expect(agent.isShowingEverything)
+        // Nothing is pressed or held after quit.
+        controller.reveal(bluetooth)
+        #expect(controller.revealingForTesting == nil)
+        try? await Task.sleep(for: .milliseconds(300))
+        #expect(fake.presses == 1)
+    }
+
+    @Test func aPauseEndsTheHold() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let (controller, agent, _, fake, _) = try await holding(suite)
+        agent.camera.isRunning = true
+        await controller.refresh()
+        #expect(controller.isPausedForCamera, "the pause still says why items show")
+        #expect(controller.revealingForTesting == nil)
+        #expect(await pollingStopped(fake))
+        #expect(fake.presses == 1)
+        controller.quit()
+    }
+
+    @Test func showAllEndsTheHold() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let (controller, agent, model, fake, bluetooth) = try await holding(suite)
+        model.setHidden(false, for: bluetooth)
+        controller.synchronize()
+        #expect(agent.isShowingEverything)
+        #expect(controller.revealingForTesting == nil)
+        #expect(await pollingStopped(fake))
+        #expect(fake.presses == 1)
+        controller.quit()
+    }
+
+    @Test func aClickWhileHidingIsPausedPressesOnceAndHoldsNothing() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let (controller, agent, _, fake, bluetooth) = try await controller(suite, cameraInUse: true)
+        #expect(controller.isPausedForCamera)
+        #expect(agent.isShowingEverything)
+        controller.reveal(bluetooth)
+        #expect(controller.revealingForTesting == nil, "the item shows anyway, so nothing holds it")
+        await waitUntil { fake.presses == 1 }
+        try? await Task.sleep(for: .milliseconds(450))
+        #expect(fake.presses == 1, "the click opens the item, once")
+        #expect(fake.polls == 0, "nothing waits or polls")
+        #expect(agent.isShowingEverything)
+        controller.quit()
+    }
+
+    @Test func aClickWithNothingToHidePressesOnceAndHoldsNothing() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let (controller, agent, model, fake, bluetooth) = try await controller(suite)
+        model.setHidden(false, for: bluetooth)
+        controller.synchronize()
+        #expect(agent.isShowingEverything)
+        controller.reveal(bluetooth)
+        #expect(controller.revealingForTesting == nil)
+        await waitUntil { fake.presses == 1 }
+        try? await Task.sleep(for: .milliseconds(450))
+        #expect(fake.presses == 1)
+        #expect(fake.polls == 0)
+        controller.quit()
+    }
+
+    @Test func revealingWhileAsleepPressesNothing() async throws {
+        let (_, suite) = ScratchDefaults.make(label: "MenuBar")
+        defer { ScratchDefaults.destroy(suite) }
+        let (controller, _, _, fake, bluetooth) = try await holding(suite)
+        controller.sleep()
+        controller.reveal(bluetooth)
+        #expect(controller.revealingForTesting == nil)
+        try? await Task.sleep(for: .milliseconds(300))
+        #expect(fake.presses == 1)
+        controller.quit()
     }
 }

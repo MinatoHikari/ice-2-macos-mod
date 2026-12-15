@@ -17,6 +17,7 @@ final class IceBarPanel: NSPanel {
     private let hostingView: NSHostingView<IceBarView>
     private var monitors = [Any]()
     private var anchor: (x: CGFloat, screen: NSScreen)?
+    private var closingClick = IceBarClickClose()
 
     init(model: SettingsModel, onPress: @escaping (MenuBarItem) -> Void) {
         self.model = model
@@ -41,7 +42,14 @@ final class IceBarPanel: NSPanel {
         glass.cornerRadius = 14
         glass.contentView = hostingView
         contentView = glass
-        setAccessibilityLabel(L("app.iceBar.title"))
+        applyName()
+    }
+
+    /// Names the panel for VoiceOver and screen tools, in the current language. A borderless
+    /// window draws no title, but its title is what they read (AXTitle).
+    private func applyName() {
+        title = L("app.iceBar.title")
+        setAccessibilityLabel(title)
     }
 
     override var canBecomeKey: Bool { true }
@@ -52,17 +60,23 @@ final class IceBarPanel: NSPanel {
             hide()
             return
         }
+        guard closingClick.iconClickOpens(onLeftRelease: NSApp.currentEvent?.type == .leftMouseUp) else {
+            removeMonitors()
+            return
+        }
         let mouse = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else {
             return
         }
         anchor = (anchorX, screen)
+        applyName()
         layOut()
         makeKeyAndOrderFront(nil)
         installMonitors()
     }
 
     func hide() {
+        closingClick.forget()
         removeMonitors()
         orderOut(nil)
     }
@@ -85,8 +99,8 @@ final class IceBarPanel: NSPanel {
     /// Closes on a click anywhere else or on Escape. A click on the Ice icon toggles instead.
     private func installMonitors() {
         removeMonitors()
-        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: { [weak self] _ in
-            self?.hide()
+        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: { [weak self] event in
+            self?.hideFromClick(event)
         }) {
             monitors.append(monitor)
         }
@@ -104,12 +118,46 @@ final class IceBarPanel: NSPanel {
             // A click in another of Ice's windows, such as Settings. Not the Ice icon's own
             // window: its click toggles the Ice Bar, which would reopen it right away.
             if let window = event.window, window !== self, !window.className.contains("StatusBar") {
-                hide()
+                hideFromClick(event)
             }
             return event
         }) {
             monitors.append(monitor)
         }
+    }
+
+    /// Closes on a press outside the bar. A left press is remembered until the next press, so its
+    /// release on the Ice icon doesn't reopen the bar.
+    private func hideFromClick(_ press: NSEvent) {
+        hide()
+        closingClick.closed(byLeftPress: press.type == .leftMouseDown)
+        guard press.type == .leftMouseDown else {
+            return
+        }
+        let presses: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        // The closing press itself may still reach the new monitors.
+        let pressedAt = press.timestamp
+        let isLater = { (event: NSEvent) in event.timestamp > pressedAt }
+        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: presses, handler: { [weak self] event in
+            if isLater(event) {
+                self?.forgetClosingClick()
+            }
+        }) {
+            monitors.append(monitor)
+        }
+        if let monitor = NSEvent.addLocalMonitorForEvents(matching: presses, handler: { [weak self] event in
+            if isLater(event) {
+                self?.forgetClosingClick()
+            }
+            return event
+        }) {
+            monitors.append(monitor)
+        }
+    }
+
+    private func forgetClosingClick() {
+        closingClick.forget()
+        removeMonitors()
     }
 
     private func removeMonitors() {
@@ -126,7 +174,7 @@ struct IceBarView: View {
     var onDrop: () -> Void = {}
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(alignment: .top, spacing: 2) {
             if model.hiddenItems.isEmpty {
                 Text(L("app.iceBar.empty"))
                     .foregroundStyle(.secondary)
@@ -137,13 +185,28 @@ struct IceBarView: View {
                 Button {
                     onPress(item)
                 } label: {
-                    ItemIcon(item: item, size: 20)
-                        .frame(width: 32, height: 28)
-                        .contentShape(Rectangle())
+                    VStack(spacing: 2) {
+                        ItemIcon(item: item, size: 20)
+                            .frame(width: 32, height: 28)
+                        // macOS ignores a reveal for an app it keys by name, so the click that
+                        // does nothing is explained here.
+                        if model.isKeyedByName(item) {
+                            Text(L("app.iceBar.keyedByName"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(width: 150)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.bottom, 4)
+                        }
+                    }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(ItemAppearance.name(for: item))
                 .accessibilityLabel(ItemAppearance.name(for: item))
+                // The label replaces the caption under the icon, so it is read as the hint.
+                .accessibilityHint(model.isKeyedByName(item) ? L("app.iceBar.keyedByName") : "")
                 .draggable(item.id)
                 .dropDestination(for: String.self) { ids, _ in
                     guard

@@ -35,7 +35,7 @@
 # CFBundleShortVersionString is asserted to be numeric X.Y.Z and is never modified. It used to
 # be suffixed " (Debug)" here; MAC-APP-RELEASE-LIFECYCLE.md forbids that outright, because that
 # field is the sole source of truth for the version the public `vX.Y.Z` tag is checked against,
-# and a debug build is the *same* numeric candidate as the next release — "Debug" is a channel
+# and a debug build is the same numeric candidate as the next release — "Debug" is a channel
 # label, never part of a version number. DragonKit 3.3.0's DragonAbout.buildChannel(_:) reads
 # DragonBuildChannel and renders the label beside the version instead.
 #
@@ -68,6 +68,19 @@ SIGN_CERT_SHA1="975b9679a2f7eb512fe55179aedc160c2008ba8d"
 # see which checkout xcodebuild builds, and a directory computed at run time hides that.
 if [[ ! -d Ice.xcodeproj || ! -f scripts/run-debug.sh ]]; then
   echo "error: run this from the repository root: bash scripts/run-debug.sh …" >&2
+  exit 2
+fi
+
+# The codesign line below signs with a literal fingerprint (a computed value can't be read by the
+# bot guard that vets codesign calls). Fail here if that literal and SIGN_CERT_SHA1 ever differ.
+sign_literal=$(awk '
+  /^codesign --force --deep --sign / { count++; if (NF == 6) fingerprint = $5 }
+  END { if (count == 1) print fingerprint }
+' scripts/run-debug.sh)
+if [[ ! "$sign_literal" =~ ^[0-9A-Fa-f]{40}$ ]] \
+  || [[ "$(echo "$sign_literal" | tr '[:lower:]' '[:upper:]')" != "$(echo "$SIGN_CERT_SHA1" | tr '[:lower:]' '[:upper:]')" ]]; then
+  echo "error: the codesign line in scripts/run-debug.sh must sign with the literal SIGN_CERT_SHA1" >&2
+  echo "       ($SIGN_CERT_SHA1), found: ${sign_literal:-none}. Update both together." >&2
   exit 2
 fi
 
@@ -180,7 +193,10 @@ fi
 
 # Editing Info.plist invalidates the code signature, so re-sign, deep: the bundle carries
 # Sparkle.framework and the MenuBarItemService XPC, and a broken signature on either makes
-# the app fail to launch rather than fail visibly.
+# the app fail to launch rather than fail visibly. xcodebuild already signed the build with the
+# same certificate (the Debug configuration's ICE_DEBUG_SIGN_IDENTITY_, ad-hoc only when CI=true),
+# so this re-sign only repairs the seal after the stamping and drops Xcode's injected debug
+# entitlements; scripts/check-debug-signing.sh checks the build Xcode made.
 #
 # TCC binds a grant to the designated requirement. Ad-hoc, that is the cdhash, so every
 # rebuild is a new app and Accessibility / Screen Recording must be granted again. Signed
@@ -206,7 +222,7 @@ if ! identities=$(security find-identity -p codesigning 2>&1) \
   exit 1
 fi
 echo "==> Re-signing after stamping Debug channel, v$short_version ($build_number), as: $SIGN_IDENTITY ($SIGN_CERT_SHA1)"
-codesign --force --deep --sign "$sign_sha1_upper" "$app"
+codesign --force --deep --sign 975B9679A2F7EB512FE55179AEDC160C2008BA8D "$app"
 
 # Check the signature is exactly the stable one before it replaces the installed copy.
 expected_requirement="designated => identifier \"$DEBUG_ID\" and certificate leaf = H\"$SIGN_CERT_SHA1\""

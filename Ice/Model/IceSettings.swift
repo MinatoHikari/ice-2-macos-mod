@@ -19,11 +19,26 @@ struct IceSettings: Codable, Equatable, Sendable {
     /// Whether the Ice icon is in the menu bar. With it hidden, Settings is the way back in.
     var showInMenuBar = true
 
-    /// The ids of hidden items (see ``MenuBarItem/id``). Every other item is shown.
+    /// Whether an item Ice finds for the first time starts as Hide ("Default for new items").
+    /// Show by default. Changing it leaves the items already ordered as they are.
+    var hideNewItems = false
+
+    /// The ids of concealed items (see ``MenuBarItem/id``): every item set to Hide or Invisible.
+    /// Every other item is shown in the menu bar.
     var hidden: Set<String> = []
+
+    /// The ids of invisible items: hidden items the Ice Bar leaves out. An id here counts only
+    /// while it is also in ``hidden``. A 3.x build before this setting treats every hidden item
+    /// as Hide, because an absent key takes its default (an empty set).
+    var invisible: Set<String> = []
 
     /// One order of item ids, shared by the Ice Bar and the Settings list.
     var order: [String] = []
+
+    /// The apps added in Settings so they hide even before Ice sees them (see ``AddedApp``):
+    /// bundle identifier → the app. An older 3.x build ignores it and still hides them, because
+    /// their helpers' visibility is kept in ``hidden`` too.
+    var addedApps: [String: AddedApp] = [:]
 
     /// The last name seen for each item, so an app that isn't running stays readable.
     var names: [String: String] = [:]
@@ -39,12 +54,27 @@ struct IceSettings: Codable, Equatable, Sendable {
     /// Ice hides it can no longer see a newly launched one; forgotten when the build changes.
     var appsMacOSHides: [String: String] = [:]
 
-    /// The ids of items that are completely hidden: hidden from both the menu bar and the Ice Bar,
-    /// yet still searchable and openable via Quick Search.
-    var alwaysHidden: Set<String> = []
-
     /// The global keyboard shortcut that opens the Quick Search panel, or nil when unassigned.
     var searchHotKey: HotKey? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case launchAtLogin
+        case language
+        case showInMenuBar
+        case hideNewItems
+        case hidden
+        case invisible
+        case order
+        case addedApps
+        case names
+        case pausesHidingForAppsMacOSHides
+        case appsMacOSHides
+        case searchHotKey
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case alwaysHidden
+    }
 
     init() {}
 
@@ -54,14 +84,24 @@ struct IceSettings: Codable, Equatable, Sendable {
         launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? defaults.launchAtLogin
         language = try container.decodeIfPresent(String.self, forKey: .language)
         showInMenuBar = try container.decodeIfPresent(Bool.self, forKey: .showInMenuBar) ?? defaults.showInMenuBar
+        hideNewItems = try container.decodeIfPresent(Bool.self, forKey: .hideNewItems) ?? defaults.hideNewItems
         hidden = try container.decodeIfPresent(Set<String>.self, forKey: .hidden) ?? defaults.hidden
+        invisible = try container.decodeIfPresent(Set<String>.self, forKey: .invisible) ?? defaults.invisible
         order = try container.decodeIfPresent([String].self, forKey: .order) ?? defaults.order
+        addedApps = try container.decodeIfPresent([String: AddedApp].self, forKey: .addedApps) ?? defaults.addedApps
         names = try container.decodeIfPresent([String: String].self, forKey: .names) ?? defaults.names
         pausesHidingForAppsMacOSHides = try container.decodeIfPresent(Bool.self, forKey: .pausesHidingForAppsMacOSHides)
             ?? defaults.pausesHidingForAppsMacOSHides
         appsMacOSHides = try container.decodeIfPresent([String: String].self, forKey: .appsMacOSHides) ?? defaults.appsMacOSHides
-        alwaysHidden = try container.decodeIfPresent(Set<String>.self, forKey: .alwaysHidden) ?? defaults.alwaysHidden
         searchHotKey = try container.decodeIfPresent(HotKey.self, forKey: .searchHotKey)
+
+        // Migrate legacy `alwaysHidden` from pre-upstream builds into upstream's `hidden` + `invisible`.
+        let legacyContainer = try decoder.container(keyedBy: LegacyCodingKeys.self)
+        if let legacyAlwaysHidden = try legacyContainer.decodeIfPresent(Set<String>.self, forKey: .alwaysHidden),
+           !legacyAlwaysHidden.isEmpty {
+            hidden.formUnion(legacyAlwaysHidden)
+            invisible.formUnion(legacyAlwaysHidden)
+        }
     }
 }
 
@@ -70,7 +110,7 @@ struct SearchableMenuBarItem: Identifiable, Equatable, Hashable, Sendable {
     enum Status: Equatable, Hashable, Sendable {
         case shown
         case hidden
-        case alwaysHidden
+        case invisible
         case hiddenByMacOS
     }
 
@@ -98,121 +138,114 @@ extension IceSettings {
 // MARK: Items
 
 extension IceSettings {
-    /// How a menu bar item is displayed.
-    enum ItemVisibility: Int, CaseIterable, Equatable, Hashable, Sendable {
-        /// Visible in the menu bar.
-        case show
-        /// Hidden from the menu bar, shown in the Ice Bar.
-        case hide
-        /// Hidden from both the menu bar and the Ice Bar; accessible via Quick Search.
-        case alwaysHide
-    }
-
-    /// Every item id hidden from the menu bar (`hidden` plus `alwaysHidden`).
-    var allHidden: Set<String> {
-        hidden.union(alwaysHidden)
-    }
-
-    /// Adds newly discovered items to the end of the order (they start as Show) and records
+    /// Adds newly discovered items to the end of the order (see ``addNew(_:)``) and records
     /// each app's current name.
     mutating func merge(discovered: [MenuBarItem]) {
+        recordIconBundles(discovered: discovered)
         var known = Set(order)
-        for item in discovered {
+        // A helper's item is its added app's, which keeps the name it was added with.
+        let owners = helperOwners
+        for original in discovered {
+            let item = canonical(original)
             if known.insert(item.id).inserted {
-                order.append(item.id)
+                addNew(item.id)
             }
-            if item.bundleIdentifier != nil, !item.name.isEmpty, names[item.id] != item.name {
+            if let bundle = original.bundleIdentifier, owners[bundle] == nil, !item.name.isEmpty, names[item.id] != item.name {
                 names[item.id] = item.name
             }
         }
     }
 
-    /// The items Settings lists, in order: everything on screen now, plus hidden or always-hidden
-    /// items whose app isn't running so they can still be shown again, plus the items macOS hides
-    /// on its own (`hiddenByMacOS`, see ``MacOSHiddenApps``). A shown app that quit drops out of
-    /// the list but keeps its place in the order for when it returns.
-    func listedItems(discovered: [MenuBarItem], hiddenByMacOS: Set<String> = []) -> [MenuBarItem] {
-        let present = Dictionary(discovered.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        // An app macOS hides may never have been on screen for Ice to order it.
-        let unordered = hiddenByMacOS.subtracting(order).sorted()
-        return (order + unordered).compactMap { id in
-            if let item = present[id] {
-                return item
-            }
-            guard hidden.contains(id) || alwaysHidden.contains(id) || hiddenByMacOS.contains(id) else {
-                return nil
-            }
-            return MenuBarItem(id: id, name: names[id] ?? "")
+    /// Adds an item Ice hasn't ordered before to the end of the order, set to Hide when
+    /// ``hideNewItems`` is on. Every way an item first joins the order comes through here, so
+    /// the default applies once, and an item already ordered keeps the choice it has.
+    private mutating func addNew(_ id: String) {
+        order.append(id)
+        if hideNewItems {
+            hidden.insert(id)
         }
     }
 
-    /// What the Ice Bar shows: the hidden items (excluding always-hidden items), in order, that
-    /// still have something to open. Hidden items are absent from MenuBarAgent's tree, so for an
-    /// app the sign is that it is running; a system item is always there.
+    /// The items Settings lists, in order: everything on screen now, plus hidden items whose
+    /// app isn't running so they can still be shown again, plus the items macOS hides on its
+    /// own (`hiddenByMacOS`, see ``MacOSHiddenApps``). A shown app that quit drops out of the
+    /// list but keeps its place in the order for when it returns. An id in `pendingShown` (just
+    /// set to Show, so no longer hidden and absent from the last read, which began while it was
+    /// hidden) stays listed until a later read confirms or rejects it.
+    func listedItems(
+        discovered: [MenuBarItem],
+        hiddenByMacOS: Set<String> = [],
+        pendingShown: Set<String> = []
+    ) -> [MenuBarItem] {
+        let present = Dictionary(discovered.map(canonical).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        // An app macOS hides may never have been on screen for Ice to order it.
+        let unordered = hiddenByMacOS.subtracting(order).sorted()
+        // A helper of an added app is listed as that app, never as a row of its own.
+        let helpers = Set(helperOwners.keys.map { "bundle:\($0)" })
+        var listed = Set<String>()
+        return (order + unordered).compactMap { id in
+            guard !helpers.contains(id), listed.insert(id).inserted else {
+                return nil
+            }
+            if let item = present[id] {
+                return item
+            }
+            // An added app stays listed, running or not, until it is removed.
+            guard hidden.contains(id) || hiddenByMacOS.contains(id) || pendingShown.contains(id)
+                || addedApp(for: id) != nil
+            else {
+                return nil
+            }
+            return MenuBarItem(id: id, name: names[id] ?? "").map(withAddedPath)
+        }
+    }
+
+    /// What the Ice Bar shows: the hidden items, in order, that still have something to open.
+    /// Hidden items are absent from MenuBarAgent's tree, so for an app the sign is that it is
+    /// running; a system item is always there.
     func iceBarItems(discovered: [MenuBarItem], runningBundles: Set<String>) -> [MenuBarItem] {
         listedItems(discovered: discovered).filter { item in
-            hidden.contains(item.id)
-                && !alwaysHidden.contains(item.id)
-                && item.bundleIdentifier.map(runningBundles.contains) ?? true
+            hidden.contains(item.id) && !invisible.contains(item.id)
+                && isRunning(item, runningBundles: runningBundles)
         }
     }
 
     /// Every active menu bar item available to Quick Search: items on screen right now plus
-    /// running hidden, always-hidden, and macOS-hidden items (and all system items).
+    /// running hidden, invisible, and macOS-hidden items (and all system items).
     func searchableItems(
         discovered: [MenuBarItem],
         runningBundles: Set<String>,
         hiddenByMacOS: Set<String> = []
     ) -> [SearchableMenuBarItem] {
-        let presentIDs = Set(discovered.map(\.id))
+        let presentIDs = Set(discovered.map(canonical).map(\.id))
         return listedItems(discovered: discovered, hiddenByMacOS: hiddenByMacOS).compactMap { item in
-            let isAvailable = presentIDs.contains(item.id)
-                || item.bundleIdentifier.map(runningBundles.contains) ?? true
+            let isAvailable = presentIDs.contains(item.id) || isRunning(item, runningBundles: runningBundles)
             guard isAvailable else {
                 return nil
             }
-            let status: SearchableMenuBarItem.Status
-            if alwaysHidden.contains(item.id) {
-                status = .alwaysHidden
-            } else if hidden.contains(item.id) {
-                status = .hidden
-            } else if hiddenByMacOS.contains(item.id) {
-                status = .hiddenByMacOS
-            } else {
-                status = .shown
+            let status: SearchableMenuBarItem.Status = switch visibility(of: item.id) {
+            case .invisible: .invisible
+            case .hide: .hidden
+            case .show: hiddenByMacOS.contains(item.id) ? .hiddenByMacOS : .shown
             }
             return SearchableMenuBarItem(item: item, status: status)
         }
     }
 
-    func visibility(for id: String) -> ItemVisibility {
-        if alwaysHidden.contains(id) {
-            return .alwaysHide
+    /// What Settings shows for one item.
+    func visibility(of id: String) -> ItemVisibility {
+        guard hidden.contains(id) else {
+            return .show
         }
-        if hidden.contains(id) {
-            return .hide
-        }
-        return .show
+        return invisible.contains(id) ? .invisible : .hide
     }
 
-    mutating func setVisibility(_ visibility: ItemVisibility, for id: String) {
-        switch visibility {
-        case .show:
-            hidden.remove(id)
-            alwaysHidden.remove(id)
-        case .hide:
-            hidden.insert(id)
-            alwaysHidden.remove(id)
-        case .alwaysHide:
-            alwaysHidden.insert(id)
-            hidden.remove(id)
-        }
-    }
-
+    /// Whether the item is concealed from the menu bar (Hide or Invisible).
     func isHidden(_ id: String) -> Bool {
-        allHidden.contains(id)
+        hidden.contains(id)
     }
 
+    /// Sets Hide (`true`) or Show (`false`). Kept for the two-way callers and tests.
     mutating func setHidden(_ isHidden: Bool, for id: String) {
         setVisibility(isHidden ? .hide : .show, for: id)
     }
@@ -225,10 +258,13 @@ extension IceSettings {
     /// `forgotten` lists apps to drop.
     mutating func recordAppsMacOSHides(learned: [String: String], forgotten: Set<String> = []) {
         // A learned app joins the order (if it isn't there yet) so Settings can list and move it.
+        // It may be learned before discovery ever ordered it, so it takes the new-item default
+        // here; set to Hide, it is hidden rather than pausing hiding (see appsThatPauseHiding).
+        // Ice itself is never kept, also when an older build saved it or a caller passes it.
+        let learned = learned.filter { !MacOSHiddenApps.isIce($0.key) }
         for bundle in learned.keys.sorted() where !order.contains("bundle:\(bundle)") {
-            order.append("bundle:\(bundle)")
+            addNew("bundle:\(bundle)")
         }
-        // Ice itself is never kept, also when an older build saved it.
         var updated = appsMacOSHides.merging(learned) { _, new in new }.filter { !MacOSHiddenApps.isIce($0.key) }
         for bundle in forgotten {
             updated[bundle] = nil
@@ -262,8 +298,18 @@ extension IceSettings {
         }
         let learned = rememberedAppsMacOSHides.compactMap { bundle, build in runningBuilds[bundle] == build ? bundle : nil }
         return Set(learned).union(suspects.intersection(runningBuilds.keys))
-            .filter { !allHidden.contains("bundle:\($0)") && !MacOSHiddenApps.isIce($0) }
+            .filter { !hidden.contains("bundle:\($0)") && !MacOSHiddenApps.isIce($0) }
     }
+}
+
+/// The three states Settings offers for one menu bar item.
+enum ItemVisibility: Hashable, Sendable {
+    /// In the menu bar.
+    case show
+    /// Hidden from the menu bar and waiting in the Ice Bar.
+    case hide
+    /// Hidden from the menu bar and never shown in the Ice Bar.
+    case invisible
 }
 
 // MARK: Order
@@ -310,10 +356,12 @@ extension IceSettings {
         ("launchAtLogin", "app.backup.contents.launchAtLogin"),
         ("language", "app.backup.contents.language"),
         ("showInMenuBar", "app.backup.contents.showInMenuBar"),
+        ("hideNewItems", "app.backup.contents.hideNewItems"),
         ("hidden", "app.backup.contents.hidden"),
+        ("invisible", "app.backup.contents.invisible"),
         ("order", "app.backup.contents.order"),
+        ("addedApps", "app.backup.contents.addedApps"),
         ("pausesHidingForAppsMacOSHides", "app.backup.contents.pausesHidingForAppsMacOSHides"),
-        ("alwaysHidden", "app.backup.contents.alwaysHidden"),
         ("searchHotKey", "app.backup.contents.searchHotKey"),
     ]
 }

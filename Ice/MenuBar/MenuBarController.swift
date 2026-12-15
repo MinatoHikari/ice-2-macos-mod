@@ -32,6 +32,26 @@ struct MenuBarAgentClient {
     var failureBackoff: Duration = .seconds(15)
     /// Whether to install the Notification Center bridge's event tap.
     var installsEventTap = true
+    /// The cameras (see ``CameraMonitor``).
+    var camera: CameraHardware = .live
+    /// The running apps without a Dock icon, as menu bar apps and their helpers are: the
+    /// newcomers the check in ``MenuBarController/refresh()`` looks at.
+    var appsWithoutDockIcon: @Sendable () -> [BackgroundApp] = {
+        NSWorkspace.shared.runningApplications.compactMap { app in
+            guard app.activationPolicy == .accessory, let bundle = app.bundleIdentifier else {
+                return nil
+            }
+            return BackgroundApp(
+                bundle: bundle,
+                process: MacOSHiddenApps.Process(pid: app.processIdentifier, launched: app.launchDate)
+            )
+        }
+    }
+
+    struct BackgroundApp: Sendable {
+        var bundle: String
+        var process: MacOSHiddenApps.Process
+    }
 
     static let live = MenuBarAgentClient(
         isAvailable: { ICEMenuBarAgentAvailable() },
@@ -65,6 +85,9 @@ final class MenuBarController {
     /// Why hiding is off right now, or nil when it works.
     private(set) var errorMessage: String?
 
+    /// Whether hiding is paused because a camera is in use (see ``CameraMonitor``).
+    private(set) var isPausedForCamera = false
+
     @ObservationIgnored private let model: SettingsModel
     @ObservationIgnored private let client: MenuBarAgentClient
     /// How many reads one recheck makes before it gives up.
@@ -75,18 +98,30 @@ final class MenuBarController {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var activationTimeout: Task<Void, Never>?
     @ObservationIgnored private var isRefreshing = false
-    /// The hidden item shown while its menu is open, from the Ice Bar or Quick Search.
+    /// The hidden item shown while what it opened is open, from the Ice Bar or Quick Search.
     @ObservationIgnored private var revealing: String?
     /// True when revealing an app that macOS drops under any assertion (requires releasing it).
     @ObservationIgnored private var isRevealingMacOSHidden = false
     @ObservationIgnored private var revealDismissRequested = false
+    /// Whether the Ice Bar is open (set by the app delegate): a newcomer check waits until it
+    /// closes, since it would show every hidden item under the open bar.
+    @ObservationIgnored var isIceBarOpen: @MainActor () -> Bool = { false }
     @ObservationIgnored private var revealTask: Task<Void, Never>?
+    /// Stands in for MenuBarAgent's press in tests: the owner's pid, or 0 if the item isn't
+    /// found. Nil presses the real item.
+    @ObservationIgnored var revealPress: ((MenuBarItem) -> pid_t)?
+    /// Stands in for the window list in tests (see ``windows(onScreenOnly:)``). Nil reads the
+    /// real windows.
+    @ObservationIgnored var revealWindows: ((_ onScreenOnly: Bool) -> [RevealHold.Window])?
+    /// Active Space changes seen, so a reveal's wait can tell one happened (see ``RevealHold``).
+    @ObservationIgnored private var spaceChanges = 0
     @ObservationIgnored private var macOSHiddenApps = MacOSHiddenApps()
     /// When the assertion last took effect or went away, so a read can wait for items to settle.
     @ObservationIgnored private var hidingChangedAt = ContinuousClock.now
     /// Each running process's build (see ``build(of:)``), by pid.
     @ObservationIgnored private var builds: [pid_t: String] = [:]
     @ObservationIgnored private var recheckTask: Task<Void, Never>?
+    @ObservationIgnored private var shownRefreshTask: Task<Void, Never>?
     /// Between willSleep and didWake: nothing may take an assertion.
     @ObservationIgnored private var isSuspendedForSleep = false
     /// After ``quit()``: for good.
@@ -100,6 +135,7 @@ final class MenuBarController {
     @ObservationIgnored private var hideNotBefore: ContinuousClock.Instant?
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     @ObservationIgnored private let logger = Logger(category: "MenuBar")
+    @ObservationIgnored private let camera: CameraMonitor
 
     // Notification Center bridge state. See the extension at the end of this file.
     @ObservationIgnored fileprivate var isSuspendedForNotificationCenter = false
@@ -109,10 +145,16 @@ final class MenuBarController {
     init(model: SettingsModel, client: MenuBarAgentClient = .live) {
         self.model = model
         self.client = client
+        camera = CameraMonitor(hardware: client.camera)
     }
 
     func start() {
-        model.onHiddenChange = { [weak self] in self?.synchronize() }
+        model.onHiddenChange = { [weak self] in
+            self?.synchronize()
+            self?.scheduleShownRefresh()
+        }
+        camera.onChange = { [weak self] in self?.synchronize() }
+        camera.start()
         NSWorkspace.shared.publisher(for: \.runningApplications)
             .debounce(for: .milliseconds(300), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -126,8 +168,12 @@ final class MenuBarController {
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)
             .sink { [weak self] _ in self?.sleep() }
             .store(in: &cancellables)
-        // No Space-change observer: assertions keep hiding across Spaces, and re-taking them
-        // there would flash every hidden item.
+        // A Space change only counts, for a reveal's wait: assertions keep hiding across Spaces,
+        // and re-taking them there would flash every hidden item.
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.spaceChanges += 1 }
+            .store(in: &cancellables)
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.wake() }
@@ -139,8 +185,9 @@ final class MenuBarController {
     /// ``wake()``. Set first, so a refresh in flight can't.
     func sleep() {
         isSuspendedForSleep = true
+        camera.stop()
         cancelRecheck()
-        cancelReveal()
+        endReveal()
         restore()
     }
 
@@ -152,6 +199,9 @@ final class MenuBarController {
         isSuspendedForSleep = false
         macOSHiddenApps.requireBaseline()
         restore()
+        // From unknown (in use) until the cameras are read again.
+        camera.start()
+        // A just-shown row still pending after sleep is reconciled by this read or the 15 s timer's.
         Task { await refresh() }
     }
 
@@ -160,8 +210,9 @@ final class MenuBarController {
     func quit() {
         isStopped = true
         cancellables.removeAll()
+        camera.stop()
         cancelRecheck()
-        cancelReveal()
+        endReveal()
         restore()
     }
 
@@ -187,9 +238,11 @@ final class MenuBarController {
         if client.installsEventTap {
             installNotificationCenterBridgeIfNeeded()
         }
+        camera.update()
         isRefreshing = true
         defer { isRefreshing = false }
         let hidingBefore = currentHiding
+        let showMark = model.showMark
         let stateBefore = (generation, pendingAssertion == nil, hidingChangedAt)
         let runningBefore = Self.runningProcesses(NSWorkspace.shared.runningApplications)
         let snapshot = await Task.detached(priority: .utility) { [client] in client.snapshot() }.value
@@ -209,7 +262,7 @@ final class MenuBarController {
             runningBefore: runningBefore,
             runningAfter: Self.runningProcesses(runningApps),
             alive: Set(runningApps.map(Self.process)),
-            hidden: model.settings.allHidden,
+            hidden: model.settings.hidden,
             learned: Set(model.settings.rememberedAppsMacOSHides.keys),
             settled: Self.settledProcesses(runningApps)
         ))
@@ -243,11 +296,22 @@ final class MenuBarController {
         if macOSHiddenApps.suspects != suspectsBefore, !macOSHiddenApps.suspects.isEmpty {
             scheduleRecheck()
         }
+        // An app that started while Ice hid: macOS drops a name-keyed icon as soon as it is made,
+        // so only a read without the assertion can show it. synchronize() below then releases
+        // the assertion and rechecks (#195). Never while an item is revealed or the Ice Bar is
+        // open: the check waits for the next read after.
+        if unchanged, case .confirmed = hidingBefore, revealing == nil, !isIceBarOpen(),
+           macOSHiddenApps.checkNewcomers(newcomerCandidates(onScreen: Self.onScreenPIDs(snapshot.rows)), now: .now) {
+            logger.notice("A menu bar app started while hiding: checking it without hiding")
+        }
         let discovered = snapshot.rows.compactMap { row in
             MenuBarItem(bundle: row["bundle"], identifier: row["identifier"], name: row["name"] ?? "")
         }
         model.update(
             discovered: discovered,
+            // A read under a changing assertion may still hide the item just shown, so it
+            // settles no pending row (shown ids are all stamped above 0).
+            readMark: unchanged && !isUnsettled(hidingBefore) ? showMark : 0,
             hiddenByMacOS: macOSHiddenApps.itemIDs,
             controlCenterIconsHiddenByMacOS: macOSHiddenApps.hasControlCenterIconsMacOSHides
         )
@@ -258,7 +322,9 @@ final class MenuBarController {
     func synchronize() {
         // Notification Center is open; the bridge re-synchronizes when it closes. Asleep: wake
         // re-synchronizes through refresh().
+        // Every early exit clears the pause notes: no pause is why items show then.
         guard !isSuspendedForNotificationCenter, !isHalted else {
+            setPauses(.none)
             return
         }
         guard client.isAvailable() else {
@@ -271,7 +337,7 @@ final class MenuBarController {
         }
         // No hiding before a baseline: an affected app already running must be seen first.
         guard macOSHiddenApps.hasBaseline else {
-            model.setPausedFor([])
+            setPauses(.none)
             apply(nil)
             scheduleRecheck()
             return
@@ -279,7 +345,7 @@ final class MenuBarController {
         // Reads keep failing while Ice hides: wait before hiding again (the 15 s timer's read
         // retries) rather than hide and show every poll.
         if let hideNotBefore, ContinuousClock.now < hideNotBefore {
-            model.setPausedFor([])
+            setPauses(.none)
             apply(nil)
             return
         }
@@ -294,24 +360,45 @@ final class MenuBarController {
         // settings, which synchronizes again.
         let stale = model.settings.staleAppsMacOSHides(runningBuilds: builds)
         guard stale.isEmpty else {
+            setPauses(.none)
             model.recordAppsMacOSHides(learned: [:], forgotten: stale)
             return
         }
         // Temporarily release the assertion when revealing an item macOS drops under assertions.
         guard !isRevealingMacOSHidden else {
-            model.setPausedFor([])
+            setPauses(.none)
             apply(nil)
             return
         }
-        let pausing = model.settings.appsThatPauseHiding(runningBuilds: builds, suspects: suspects)
-        let hiding = HidingPolicy.configuration(hidden: model.settings.allHidden, runningBundles: running, revealing: revealing)
-        model.setPausedFor(hiding == nil ? [] : pausing)
-        apply(HidingPolicy.configuration(
-            hidden: model.settings.allHidden,
+        let pausingFor = model.settings.appsThatPauseHiding(runningBuilds: builds, suspects: suspects)
+        // Paused, or nothing would hide without the reveal (Show All): the item shows anyway, so
+        // its hold ends and its wait stops polling. A press still pending goes ahead: the click
+        // still opens the item.
+        if revealing != nil, HidingPolicy.configuration(
+            hidden: model.settings.hidden,
+            runningBundles: running,
+            pausingFor: pausingFor,
+            cameraInUse: camera.isCameraInUse
+        ) == nil {
+            revealing = nil
+        }
+        let decision = HidingPolicy.decision(
+            hidden: model.settings.hidden,
             runningBundles: running,
             revealing: revealing,
-            pausingFor: pausing
-        ))
+            pausingFor: pausingFor,
+            cameraInUse: camera.isCameraInUse
+        )
+        setPauses(decision)
+        apply(decision.configuration)
+    }
+
+    /// Shows why hiding is paused, from the decision that paused it.
+    private func setPauses(_ decision: HidingPolicy.Decision) {
+        model.setPausedFor(decision.pausedForApps)
+        if isPausedForCamera != decision.pausedForCamera {
+            isPausedForCamera = decision.pausedForCamera
+        }
     }
 
     /// Forgets that macOS drops `item`'s icon (Forget in Settings): hiding resumes, and the
@@ -398,7 +485,58 @@ final class MenuBarController {
         hideNotBefore = .now + wait
     }
 
+    /// Whether hiding has settled: no assertion pending, and the last change `settleTime` ago.
+    var isHidingSettled: Bool {
+        !isUnsettled(currentHiding)
+    }
+
+    private func isUnsettled(_ hiding: MacOSHiddenApps.Hiding) -> Bool {
+        if case .unsettled = hiding {
+            return true
+        }
+        return false
+    }
+
+    /// After an item is set to Show, waits until hiding has settled (the replacement assertion
+    /// active and ``MenuBarAgentClient/settleTime`` past) and no other read is in flight, then
+    /// reads so Settings reconciles its row, which stays listed meanwhile. A read that was
+    /// incomplete or overlapped a change leaves the row pending and is tried again, up to
+    /// ``maxRechecks`` reads. An attempt that waits out its deadline gives up without reading:
+    /// the 15 s timer's read reconciles the row instead.
+    private func scheduleShownRefresh() {
+        guard model.hasPendingShown, !isHalted else {
+            return
+        }
+        shownRefreshTask?.cancel()
+        shownRefreshTask = Task { [weak self] in
+            for _ in 0..<Self.maxRechecks {
+                // Bounded: an activation that never confirms times out at 5 s and fails open.
+                var ready = false
+                for _ in 0..<120 {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    guard !Task.isCancelled, let self, !self.isHalted, self.model.hasPendingShown else {
+                        return
+                    }
+                    if !self.isRefreshing, !self.isUnsettled(self.currentHiding) {
+                        ready = true
+                        break
+                    }
+                }
+                // No await between the check above and refresh(), so it starts the read.
+                guard ready, let self else {
+                    return
+                }
+                await self.refresh()
+                guard !Task.isCancelled, self.model.hasPendingShown else {
+                    return
+                }
+            }
+        }
+    }
+
     private func cancelRecheck() {
+        shownRefreshTask?.cancel()
+        shownRefreshTask = nil
         recheckTask?.cancel()
         recheckTask = nil
     }
@@ -426,11 +564,38 @@ final class MenuBarController {
         )
     }
 
+    /// The settled processes that could own an icon macOS drops under the assertion: apps
+    /// without a Dock icon (as menu bar apps and their helpers are) that aren't Apple's or Ice,
+    /// with no item on screen, not set to Hide and not learned already. Nothing while the pause
+    /// is off, since a check shows the hidden items for a moment.
+    private func newcomerCandidates(onScreen: [String: Int32]) -> [MacOSHiddenApps.Process: String] {
+        guard model.settings.pausesHidingForAppsMacOSHides else {
+            return [:]
+        }
+        let learned = model.settings.rememberedAppsMacOSHides
+        var candidates: [MacOSHiddenApps.Process: String] = [:]
+        for app in client.appsWithoutDockIcon() {
+            let bundle = app.bundle
+            let pid = app.process.pid
+            guard
+                !bundle.hasPrefix("com.apple."), !MacOSHiddenApps.isIce(bundle, pid: pid), onScreen[bundle] != pid,
+                !model.settings.hidden.contains("bundle:\(bundle)"), learned[bundle] == nil,
+                Self.isSettled(launched: app.process.launched)
+            else {
+                continue
+            }
+            candidates[app.process] = bundle
+        }
+        return candidates
+    }
+
     /// The processes that have run for 10 s, long enough to have made their icon.
     private static func settledProcesses(_ apps: [NSRunningApplication]) -> Set<MacOSHiddenApps.Process> {
-        Set(apps.compactMap { app in
-            (app.launchDate.map { -$0.timeIntervalSinceNow >= 10 } ?? true) ? process(app) : nil
-        })
+        Set(apps.compactMap { app in isSettled(launched: app.launchDate) ? process(app) : nil })
+    }
+
+    private static func isSettled(launched: Date?) -> Bool {
+        launched.map { -$0.timeIntervalSinceNow >= 10 } ?? true
     }
 
     /// The builds of the running apps among `bundles`.
@@ -480,6 +645,20 @@ final class MenuBarController {
         return hash.map { String(format: "%02x", $0) }.joined()
     }
 
+    #if DEBUG
+    /// For tests: stands in for a reveal in flight (or its end) without pressing a real item,
+    /// so the newcomer check's reveal guard can be tested.
+    func setRevealingForTesting(_ id: String?) {
+        revealing = id
+        synchronize()
+    }
+
+    /// For tests: the item a reveal holds shown, if any.
+    var revealingForTesting: String? {
+        revealing
+    }
+    #endif
+
     // MARK: Reveal
 
     /// Opens a menu bar item chosen from Quick Search, revealing it first when hidden.
@@ -491,7 +670,7 @@ final class MenuBarController {
             Task.detached(priority: .userInitiated) {
                 ICEMenuBarAgentPress(bundle, identifiers)
             }
-        case .hidden, .alwaysHidden:
+        case .hidden, .invisible:
             reveal(item)
         case .hiddenByMacOS:
             reveal(item, releaseAssertion: true)
@@ -499,16 +678,26 @@ final class MenuBarController {
     }
 
     /// Opens a hidden item's menu from the Ice Bar or Quick Search: allows the item (it reappears
-    /// in about 65 ms), presses it for single-item apps (or displays all icons for multi-item
-    /// apps such as Stats), and hides it again once the user finishes.
+    /// in about 65 ms), presses it in MenuBarAgent's tree for single-item apps (or displays all
+    /// icons for multi-item apps such as Stats), and hides it again once what the press opened
+    /// has closed (see ``RevealHold``).
+    ///
+    /// The press and the hold are separate. A click always presses the item, also while hiding
+    /// is paused or nothing would hide (Show All), when the item shows anyway. The hold, the
+    /// wait that keeps the item shown, ends there, and its polling stops (see ``synchronize()``).
+    /// Sleep and quit end both (see ``endReveal()``): asleep or quit, nothing is pressed.
     func reveal(_ item: MenuBarItem, releaseAssertion: Bool = false) {
-        revealTask?.cancel()
+        endReveal()
+        guard !isHalted else {
+            return
+        }
         revealing = item.id
         isRevealingMacOSHidden = releaseAssertion
         synchronize()
+        let id = item.id
         revealTask = Task { [weak self] in
             await self?.pressRevealedItem(item)
-            guard let self, !Task.isCancelled else {
+            guard let self, !Task.isCancelled, self.revealing == id else {
                 return
             }
             self.revealing = nil
@@ -517,7 +706,9 @@ final class MenuBarController {
         }
     }
 
-    private func cancelReveal() {
+    /// Ends a reveal at sleep, quit or the next reveal: stops its press and its wait, and forgets
+    /// the hold. The caller decides what shows next (sleep and quit restore).
+    private func endReveal() {
         revealTask?.cancel()
         revealTask = nil
         revealing = nil
@@ -528,14 +719,23 @@ final class MenuBarController {
     private func pressRevealedItem(_ item: MenuBarItem) async {
         let bundle = item.bundleIdentifier
         let identifiers = item.systemIdentifiers
+        // The item needs a moment to reappear; retry until it is in the tree. Every window just
+        // before the press that works, on any Space, is the baseline (see RevealHold.isOpen).
         let deadline = ContinuousClock.now + .milliseconds(1500)
         var owner: pid_t = 0
+        var before: [RevealHold.Window] = []
+        var spaceChanges = 0
         var isMultiItem = false
 
-        if let bundle {
+        if revealPress == nil, let bundle {
             var count: UInt = 0
             while count == 0, ContinuousClock.now < deadline, !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(80))
+                guard !Task.isCancelled else {
+                    return
+                }
+                before = windows(onScreenOnly: false)
+                spaceChanges = self.spaceChanges
                 let result: (count: UInt, pid: pid_t) = await Task.detached(priority: .userInitiated) {
                     var pid: pid_t = 0
                     let itemCount = ICEMenuBarAgentItemCount(bundle, &pid)
@@ -543,6 +743,9 @@ final class MenuBarController {
                 }.value
                 count = result.count
                 owner = result.pid
+            }
+            guard !Task.isCancelled else {
+                return
             }
             guard count > 0, owner != 0 else {
                 logger.notice("Could not find \(item.id, privacy: .public) to open its menu")
@@ -557,35 +760,111 @@ final class MenuBarController {
         } else {
             while owner == 0, ContinuousClock.now < deadline, !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(80))
-                owner = await Task.detached(priority: .userInitiated) {
-                    ICEMenuBarAgentPress(nil, identifiers)
-                }.value
+                // Never press after sleep or quit, which cancel the task. A pause doesn't: the click
+                // still presses the item, which shows anyway.
+                guard !Task.isCancelled else {
+                    return
+                }
+                before = windows(onScreenOnly: false)
+                spaceChanges = self.spaceChanges
+                if let revealPress {
+                    owner = revealPress(item)
+                } else {
+                    owner = await Task.detached(priority: .userInitiated) {
+                        ICEMenuBarAgentPress(bundle, identifiers)
+                    }.value
+                }
+            }
+            guard !Task.isCancelled else {
+                return
             }
             guard owner != 0 else {
                 logger.notice("Could not find \(item.id, privacy: .public) to open its menu")
                 return
             }
         }
-
+        // A pause or Show All ended the hold before or while the press ran: the item shows
+        // anyway, so there is nothing to wait for.
+        guard revealing == item.id else {
+            return
+        }
         // A system item's menu can belong to Control Center rather than the element's owner.
         var owners: Set<pid_t> = [owner]
         if item.systemNumber != nil {
             owners.formUnion(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.controlcenter")
                 .map(\.processIdentifier))
         }
-        await waitForRevealSessionToEnd(ownedBy: owners, isMultiItem: isMultiItem)
+        await waitUntilClosed(
+            item.id,
+            ownedBy: owners,
+            before: RevealHold.Baseline(before),
+            spaceChangesAtPress: spaceChanges,
+            isMultiItem: isMultiItem
+        )
     }
 
-    /// Keeps the revealed item(s) visible while any menu/popover is open or the mouse hovers
-    /// over the menu bar, and re-hides after the appropriate grace period or an outside click / Esc.
-    private func waitForRevealSessionToEnd(ownedBy owners: Set<pid_t>, isMultiItem: Bool) async {
+    /// Waits while a menu, popover or window the press opened is on screen, from the item's
+    /// app or one of its helpers, and asks ``RevealHold`` (or ``RevealSessionState`` for
+    /// multi-item apps like Stats) when to hide again. Stops as soon as the hold on `id` ends.
+    private func waitUntilClosed(
+        _ id: String,
+        ownedBy owners: Set<pid_t>,
+        before: RevealHold.Baseline,
+        spaceChangesAtPress: Int,
+        isMultiItem: Bool
+    ) async {
+        let apps = owners.map(Self.revealProcess)
+        let ice = ProcessInfo.processInfo.processIdentifier
+        var known: [pid_t: Bool] = [:]
+        let isApp: (pid_t) -> Bool = { pid in
+            if let result = known[pid] {
+                return result
+            }
+            let process = Self.revealProcess(pid)
+            let result = pid != ice
+                && (owners.contains(pid) || apps.contains { RevealHold.isPart(process, of: $0) })
+            known[pid] = result
+            return result
+        }
+        let mainMenuLevel = Int(CGWindowLevelForKey(.mainMenuWindow))
+        let statusLevel = Int(CGWindowLevelForKey(.statusWindow))
+
+        if !isMultiItem {
+            let start = ContinuousClock.now
+            var lastOpen: Duration?
+            while !Task.isCancelled, revealing == id {
+                let open = RevealHold.isOpen(
+                    before: before,
+                    now: windows(onScreenOnly: true),
+                    spaceChanged: spaceChanges != spaceChangesAtPress,
+                    isApp: isApp,
+                    mainMenuLevel: mainMenuLevel,
+                    statusLevel: statusLevel
+                )
+                let elapsed = ContinuousClock.now - start
+                if open {
+                    lastOpen = elapsed
+                }
+                let inMenuBar = revealWindows == nil && Self.isCocoaPointInMenuBar(NSEvent.mouseLocation)
+                if !inMenuBar, RevealHold.shouldHide(elapsed: elapsed, openNow: open, lastOpen: lastOpen) {
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            return
+        }
+
         revealDismissRequested = false
         var monitors = [Any]()
         if let global = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown],
             handler: { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.recordRevealOutsideClickIfNeeded(owners: owners)
+                    self?.recordRevealOutsideClickIfNeeded(
+                        isApp: isApp,
+                        mainMenuLevel: mainMenuLevel,
+                        statusLevel: statusLevel
+                    )
                 }
             }
         ) {
@@ -600,7 +879,11 @@ final class MenuBarController {
                             self?.revealDismissRequested = true
                         }
                     } else {
-                        self?.recordRevealOutsideClickIfNeeded(owners: owners)
+                        self?.recordRevealOutsideClickIfNeeded(
+                            isApp: isApp,
+                            mainMenuLevel: mainMenuLevel,
+                            statusLevel: statusLevel
+                        )
                     }
                 }
                 return event
@@ -613,15 +896,22 @@ final class MenuBarController {
             revealDismissRequested = false
         }
 
-        var state = RevealSessionState(isMultiItem: isMultiItem, startedAt: .now)
-        while !Task.isCancelled {
-            let menuOpen = Self.hasMenuWindow(ownedBy: owners)
-            let inMenuBar = Self.isCocoaPointInMenuBar(NSEvent.mouseLocation)
+        var state = RevealSessionState(isMultiItem: true, startedAt: .now)
+        while !Task.isCancelled, revealing == id {
+            let open = RevealHold.isOpen(
+                before: before,
+                now: windows(onScreenOnly: true),
+                spaceChanged: spaceChanges != spaceChangesAtPress,
+                isApp: isApp,
+                mainMenuLevel: mainMenuLevel,
+                statusLevel: statusLevel
+            )
+            let inMenuBar = revealWindows == nil && Self.isCocoaPointInMenuBar(NSEvent.mouseLocation)
             let outsideTrigger = revealDismissRequested
             revealDismissRequested = false
             if state.shouldDismiss(
                 now: .now,
-                menuOpen: menuOpen,
+                menuOpen: open,
                 mouseInMenuBar: inMenuBar,
                 outsideClickOrEscape: outsideTrigger
             ) {
@@ -631,10 +921,19 @@ final class MenuBarController {
         }
     }
 
-    private func recordRevealOutsideClickIfNeeded(owners: Set<pid_t>) {
+    private func recordRevealOutsideClickIfNeeded(
+        isApp: (pid_t) -> Bool,
+        mainMenuLevel: Int,
+        statusLevel: Int
+    ) {
         let cocoaPoint = NSEvent.mouseLocation
         if !Self.isCocoaPointInMenuBar(cocoaPoint),
-           !Self.hasMenuWindow(ownedBy: owners, containingCocoaPoint: cocoaPoint) {
+           !Self.hasOpenRevealWindow(
+               containingCocoaPoint: cocoaPoint,
+               isApp: isApp,
+               mainMenuLevel: mainMenuLevel,
+               statusLevel: statusLevel
+           ) {
             revealDismissRequested = true
         }
     }
@@ -648,58 +947,78 @@ final class MenuBarController {
         }
     }
 
-    /// Whether one of `owners` has a menu, popover, or floating panel on screen.
-    /// Window owners, levels, and bounds need no Screen Recording permission.
-    private static func hasMenuWindow(
-        ownedBy owners: Set<pid_t>,
-        containingCocoaPoint cocoaPoint: NSPoint? = nil
+    /// Whether a window belonging to `isApp` at a valid reveal layer contains `cocoaPoint`.
+    private static func hasOpenRevealWindow(
+        containingCocoaPoint cocoaPoint: NSPoint,
+        isApp: (pid_t) -> Bool,
+        mainMenuLevel: Int,
+        statusLevel: Int
     ) -> Bool {
-        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+        guard
+            let primaryHeight = NSScreen.screens.first?.frame.height,
+            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]
+        else {
             return false
         }
-        let popUpLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
-        let floatingLevel = Int(CGWindowLevelForKey(.floatingWindow))
-        let quartzPoint = cocoaPoint.flatMap(quartzPoint(fromCocoaPoint:))
-
+        let quartzPoint = CGPoint(x: cocoaPoint.x, y: primaryHeight - cocoaPoint.y)
         return windows.contains { window in
             guard
-                let pid = window[kCGWindowOwnerPID as String] as? pid_t, owners.contains(pid),
-                let layer = window[kCGWindowLayer as String] as? Int
+                let pid = window[kCGWindowOwnerPID as String] as? pid_t,
+                let layer = window[kCGWindowLayer as String] as? Int,
+                RevealHold.counts(layer: layer, mainMenuLevel: mainMenuLevel, statusLevel: statusLevel),
+                isApp(pid),
+                let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
+                let x = bounds["X"], let y = bounds["Y"],
+                let width = bounds["Width"], let height = bounds["Height"]
             else {
                 return false
             }
-            let bounds = window[kCGWindowBounds as String] as? [String: CGFloat]
-            let isMenuOrPopover: Bool
-            if layer >= popUpLevel {
-                isMenuOrPopover = true
-            } else if layer >= floatingLevel, let bounds {
-                let width = bounds["Width"] ?? 0
-                let height = bounds["Height"] ?? 0
-                isMenuOrPopover = width > 40 && height > 40
-            } else {
-                isMenuOrPopover = false
-            }
-            guard isMenuOrPopover else {
-                return false
-            }
-            if let quartzPoint {
-                guard let bounds,
-                      let x = bounds["X"], let y = bounds["Y"],
-                      let width = bounds["Width"], let height = bounds["Height"] else {
-                    return false
-                }
-                let rect = CGRect(x: x, y: y, width: width, height: height)
-                return rect.contains(quartzPoint)
-            }
-            return true
+            return CGRect(x: x, y: y, width: width, height: height).contains(quartzPoint)
         }
     }
 
-    private static func quartzPoint(fromCocoaPoint point: NSPoint) -> CGPoint? {
-        guard let primaryHeight = NSScreen.screens.first?.frame.height else {
-            return nil
+    /// The windows on screen, or every window on any Space: number, owner, layer and whether on
+    /// screen only, which need no Screen Recording permission. Empty when the list can't be
+    /// read, so nothing counts as open.
+    private func windows(onScreenOnly: Bool) -> [RevealHold.Window] {
+        if let revealWindows {
+            return revealWindows(onScreenOnly)
         }
-        return CGPoint(x: point.x, y: primaryHeight - point.y)
+        return Self.windows(onScreenOnly: onScreenOnly)
+    }
+
+    private static func windows(onScreenOnly: Bool) -> [RevealHold.Window] {
+        let options: CGWindowListOption = onScreenOnly ? [.optionOnScreenOnly] : [.optionAll]
+        guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        return windows.compactMap { window in
+            guard
+                let number = window[kCGWindowNumber as String] as? Int,
+                let pid = window[kCGWindowOwnerPID as String] as? pid_t,
+                let layer = window[kCGWindowLayer as String] as? Int
+            else {
+                return nil
+            }
+            let isOnScreen = window[kCGWindowIsOnscreen as String] as? Bool ?? onScreenOnly
+            return RevealHold.Window(number: number, owner: pid, layer: layer, isOnScreen: isOnScreen)
+        }
+    }
+
+    /// A process's bundle path (or executable path, for a process LaunchServices doesn't list,
+    /// such as an XPC service) and bundle identifier.
+    private static func revealProcess(_ pid: pid_t) -> RevealHold.Process {
+        // Links resolved, so a helper reached through one still matches its app (RevealHold.isPart).
+        if let app = NSRunningApplication(processIdentifier: pid), let url = app.bundleURL {
+            return RevealHold.Process(
+                path: url.resolvingSymlinksInPath().path,
+                bundleIdentifier: app.bundleIdentifier
+            )
+        }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        let path = length > 0 ? URL(fileURLWithPath: String(cString: buffer)).resolvingSymlinksInPath().path : nil
+        return RevealHold.Process(path: path, bundleIdentifier: nil)
     }
 
     private func apply(_ desired: HidingPolicy.Configuration?) {
@@ -768,6 +1087,7 @@ final class MenuBarController {
     }
 
     private func failOpen(_ message: String) {
+        setPauses(.none)
         restore()
         if errorMessage != message {
             logger.error("\(message, privacy: .public)")

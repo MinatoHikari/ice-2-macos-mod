@@ -383,7 +383,7 @@ private struct SearchResultRow: View {
         switch entry.status {
         case .shown: nil
         case .hidden: L("app.search.status.hidden")
-        case .alwaysHidden: L("app.search.status.alwaysHidden")
+        case .invisible: L("app.search.status.invisible")
         case .hiddenByMacOS: L("app.search.status.hiddenByMacOS")
         }
     }

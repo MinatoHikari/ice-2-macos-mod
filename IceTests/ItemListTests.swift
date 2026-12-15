@@ -58,6 +58,19 @@ struct ItemListTests {
         #expect(settings.order == [dropbox.id, stats.id])
     }
 
+    @Test func anItemJustShownStaysListedInPlaceUntilAReadSettlesIt() {
+        var settings = IceSettings()
+        settings.merge(discovered: [dropbox, stats, wifi])
+        settings.setHidden(true, for: stats.id)
+        settings.setHidden(false, for: stats.id)
+
+        // Not hidden and not discovered, only just shown.
+        let listed = settings.listedItems(discovered: [dropbox, wifi], pendingShown: [stats.id])
+        #expect(listed.map(\.id) == [dropbox.id, stats.id, wifi.id])
+        // Once the read has settled it (the app quit), it drops as before.
+        #expect(settings.listedItems(discovered: [dropbox, wifi]).map(\.id) == [dropbox.id, wifi.id])
+    }
+
     @Test func idsThatNameNothingHideableAreNotListed() {
         var settings = IceSettings()
         settings.order = ["system:2", "bundle:com.dragonapp.ice", dropbox.id]
@@ -89,30 +102,35 @@ struct ItemListTests {
         #expect(ids == [stats.id, wifi.id])
     }
 
-    @Test func alwaysHiddenItemsStayOutOfMenuBarAndIceBarButRemainListed() {
+    @Test func invisibleItemsStayConcealedAndLeaveTheIceBar() {
         var settings = IceSettings()
         settings.merge(discovered: [dropbox, stats, wifi])
-        settings.setVisibility(.hide, for: dropbox.id)
-        settings.setVisibility(.alwaysHide, for: stats.id)
-        settings.setVisibility(.alwaysHide, for: wifi.id)
+        settings.setVisibility(.invisible, for: dropbox.id)
+        settings.setVisibility(.hide, for: stats.id)
+        settings.setVisibility(.show, for: wifi.id)
 
-        #expect(settings.visibility(for: stats.id) == .alwaysHide)
-        #expect(settings.isHidden(stats.id))
-        #expect(settings.allHidden == [dropbox.id, stats.id, wifi.id])
+        #expect(settings.visibility(of: dropbox.id) == .invisible)
+        #expect(settings.visibility(of: stats.id) == .hide)
+        #expect(settings.visibility(of: wifi.id) == .show)
+        // Invisible is still concealed from the menu bar, like Hide.
+        #expect(settings.isHidden(dropbox.id))
+        #expect(settings.invisible == [dropbox.id])
 
-        // Always-hidden items stay in Settings even when not running.
-        #expect(settings.listedItems(discovered: []).map(\.id) == [dropbox.id, stats.id, wifi.id])
-
-        // Ice Bar excludes always-hidden items.
-        let iceBarIDs = settings.iceBarItems(
+        let ids = settings.iceBarItems(
             discovered: [],
             runningBundles: ["com.getdropbox.dropbox", "eu.exelban.Stats"]
         ).map(\.id)
-        #expect(iceBarIDs == [dropbox.id])
 
-        // Switching back to Show removes from both sets.
-        settings.setVisibility(.show, for: stats.id)
-        #expect(!settings.isHidden(stats.id))
-        #expect(settings.visibility(for: stats.id) == .show)
+        #expect(ids == [stats.id])
+    }
+
+    @Test func choosingShowClearsTheInvisibleState() {
+        var settings = IceSettings()
+        settings.setVisibility(.invisible, for: wifi.id)
+        settings.setVisibility(.show, for: wifi.id)
+
+        #expect(settings.visibility(of: wifi.id) == .show)
+        #expect(settings.invisible.isEmpty)
+        #expect(settings.hidden.isEmpty)
     }
 }

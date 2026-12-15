@@ -22,10 +22,12 @@ struct BackupContentsTests {
             "launchAtLogin",
             "language",
             "showInMenuBar",
+            "hideNewItems",
             "hidden",
+            "invisible",
             "order",
+            "addedApps",
             "pausesHidingForAppsMacOSHides",
-            "alwaysHidden",
             "searchHotKey",
         ])
     }

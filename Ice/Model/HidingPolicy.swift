@@ -26,6 +26,45 @@ enum HidingPolicy {
     /// Both Ice builds are always allowed, so the Ice icon can't hide itself or the other build.
     static let ownBundles: Set<String> = [Constants.releaseBundleIdentifier, "\(Constants.releaseBundleIdentifier).debug"]
 
+    /// What to hide, and why hiding is paused, from one would-hide decision.
+    struct Decision: Equatable {
+        /// What to hide, or nil to take no assertion.
+        let configuration: Configuration?
+        /// The running apps hiding is paused for; empty when nothing would hide anyway.
+        let pausedForApps: Set<String>
+        /// Whether hiding is paused because a camera is in use; false when nothing would hide anyway.
+        let pausedForCamera: Bool
+
+        /// Nothing hidden and no pause.
+        static let none = Decision(configuration: nil, pausedForApps: [], pausedForCamera: false)
+    }
+
+    /// Decides what to hide. Each pause (apps macOS hides, a camera in use) is its own reason,
+    /// and hiding resumes only once every reason has cleared. A pause is reported only when
+    /// something would hide without it, with `revealing` taken into account.
+    static func decision(
+        hidden: Set<String>,
+        runningBundles: Set<String>,
+        revealing: String? = nil,
+        pausingFor: Set<String> = [],
+        cameraInUse: Bool = false
+    ) -> Decision {
+        guard configuration(hidden: hidden, runningBundles: runningBundles, revealing: revealing) != nil else {
+            return .none
+        }
+        return Decision(
+            configuration: configuration(
+                hidden: hidden,
+                runningBundles: runningBundles,
+                revealing: revealing,
+                pausingFor: pausingFor,
+                cameraInUse: cameraInUse
+            ),
+            pausedForApps: pausingFor.intersection(runningBundles),
+            pausedForCamera: cameraInUse
+        )
+    }
+
     /// The configuration that hides `hidden`, or nil when nothing on screen needs hiding.
     ///
     /// - Parameters:
@@ -33,13 +72,17 @@ enum HidingPolicy {
     ///   - pausingFor: apps whose icons macOS drops under any assertion (see
     ///     ``MacOSHiddenApps``); while one runs, no assertion is taken, so its icon shows and
     ///     so does every hidden item.
+    ///   - cameraInUse: whether a camera is running. Assessment mode removes Control Center's
+    ///     camera indicator whatever the configuration allows, so hiding pauses while a camera
+    ///     is in use and the indicator always shows.
     static func configuration(
         hidden: Set<String>,
         runningBundles: Set<String>,
         revealing: String? = nil,
-        pausingFor: Set<String> = []
+        pausingFor: Set<String> = [],
+        cameraInUse: Bool = false
     ) -> Configuration? {
-        guard pausingFor.isDisjoint(with: runningBundles) else {
+        guard pausingFor.isDisjoint(with: runningBundles), !cameraInUse else {
             return nil
         }
         let hiding = hidden.subtracting(revealing.map { [$0] } ?? [])

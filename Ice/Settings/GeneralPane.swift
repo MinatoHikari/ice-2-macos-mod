@@ -30,6 +30,7 @@ private struct GeneralPaneView: View {
     @Bindable var model: SettingsModel
     let menuBar: MenuBarController
     let onHotKeyRecordingChange: (Bool) -> Void
+    @State private var isAddingApp = false
 
     var body: some View {
         DragonForm {
@@ -78,6 +79,25 @@ private struct GeneralPaneView: View {
                 if let message = menuBar.errorMessage {
                     Label(message, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.secondary)
+                } else if menuBar.isPausedForCamera {
+                    Label(L("app.menuBar.pausedForCamera"), systemImage: "video")
+                        .foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text(L("app.general.items.defaultVisibility"))
+                        Spacer()
+                        Picker(L("app.general.items.defaultVisibility"), selection: $model.hideNewItems) {
+                            Text(L("app.general.items.show")).tag(false)
+                            Text(L("app.general.items.hide")).tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+                    Text(L("app.general.items.defaultVisibilityHint"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 if model.offersPauseForAppsMacOSHides {
                     VStack(alignment: .leading, spacing: 2) {
@@ -99,6 +119,12 @@ private struct GeneralPaneView: View {
                     ItemRow(item: item, model: model, menuBar: menuBar)
                 }
                 .onMove { model.moveListed(fromOffsets: $0, toOffset: $1) }
+                Button {
+                    isAddingApp = true
+                } label: {
+                    Label(L("app.general.items.addApp"), systemImage: "plus")
+                }
+                .buttonStyle(.borderless)
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(L("app.general.items.note"))
@@ -108,7 +134,26 @@ private struct GeneralPaneView: View {
                 }
             }
         }
+        // On the form, not the Add App button: the form builds rows only as they scroll in.
+        .sheet(isPresented: $isAddingApp) {
+            AddAppSheet(model: model)
+        }
+        #if DEBUG
+        // A debug route (DebugLaunchRoute) asks for the sheet, as a click on Add App does.
+        .onAppear(perform: takeDebugAddAppRequest)
+        .onChange(of: DebugAddAppRequests.shared.opensAddApp) { takeDebugAddAppRequest() }
+        #endif
     }
+
+    #if DEBUG
+    private func takeDebugAddAppRequest() {
+        let requests = DebugAddAppRequests.shared
+        if requests.opensAddApp {
+            requests.opensAddApp = false
+            isAddingApp = true
+        }
+    }
+    #endif
 }
 
 private struct ItemRow: View {
@@ -129,25 +174,74 @@ private struct ItemRow: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                if let status = model.addedAppStatus(item) {
+                    Text(L(Self.statusKey(status)))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer()
+            if model.isAdded(item) {
+                if model.addedAppStatus(item) == .notFound {
+                    Button(L("app.general.items.locate")) { locate() }
+                }
+                Button(L("app.general.items.remove")) { model.removeAddedApp(item) }
+            }
             // Learning can be wrong; forgetting one app resumes hiding without turning the
             // whole pause off.
             if model.isAppMacOSHides(item) || model.isPausingHiding(item) {
-                Button(L("app.general.items.forget")) { menuBar.forget(item) }
-                    .help(L("app.general.items.forgetHelp"))
+                Button(L("app.general.items.forget")) {
+                    // An added app's row forgets the helper Ice learned, not just the app.
+                    model.forgetTargets(for: item).forEach(menuBar.forget)
+                }
+                .help(L("app.general.items.forgetHelp"))
             }
             Picker(ItemAppearance.name(for: item), selection: Binding(
-                get: { model.visibility(for: item) },
+                get: { model.visibility(of: item) },
                 set: { model.setVisibility($0, for: item) }
             )) {
-                Text(L("app.general.items.show")).tag(IceSettings.ItemVisibility.show)
-                Text(L("app.general.items.hide")).tag(IceSettings.ItemVisibility.hide)
-                Text(L("app.general.items.alwaysHide")).tag(IceSettings.ItemVisibility.alwaysHide)
+                Text(L("app.general.items.show")).tag(ItemVisibility.show)
+                Text(L("app.general.items.hide")).tag(ItemVisibility.hide)
+                Text(L("app.general.items.invisible")).tag(ItemVisibility.invisible)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
+        }
+        .contextMenu {
+            if model.isAdded(item) {
+                Button(L("app.general.items.remove")) { model.removeAddedApp(item) }
+            }
+        }
+        // The Delete key removes a selected added row.
+        .focusable(model.isAdded(item))
+        .onDeleteCommand {
+            if model.isAdded(item) {
+                model.removeAddedApp(item)
+            }
+        }
+    }
+
+    private static func statusKey(_ status: SettingsModel.AddedAppStatus) -> String {
+        switch status {
+        case .notFound: "app.general.items.notFound"
+        case .notRunning: "app.general.items.notRunning"
+        case .iconNotFound: "app.general.items.iconNotFound"
+        }
+    }
+
+    /// Locate…: points the row at the app where it is now.
+    private func locate() {
+        guard let url = AddAppPanel.pick(), let claim = model.beginLocate(item) else {
+            return
+        }
+        Task {
+            // Applied only if no later Locate… or Remove changed the row meanwhile; the model
+            // also refuses an app that can't be added before it changes anything.
+            guard let app = await model.resolve(url) else {
+                return
+            }
+            model.finishLocate(claim, with: app)
         }
     }
 }
